@@ -208,3 +208,10 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Materialized from the _periodic_shared submodule by scripts/materialize_shared.py
+# — never commit these, they are generated at build/test time.
+gaussian_input_generator_pro/cell_model.py
+gaussian_input_generator_pro/cell_preview.py
+gaussian_input_generator_pro/elements.py
+gaussian_input_generator_pro/structure_panel.py

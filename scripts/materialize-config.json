@@ -1,0 +1,9 @@
+{
+  "package": "gaussian_input_generator_pro",
+  "files": [
+    "cell_model.py",
+    "elements.py",
+    "cell_preview.py",
+    "structure_panel.py"
+  ]
+}

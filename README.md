@@ -22,6 +22,7 @@ Repo: [https://github.com/HiroYokoyama/moleditpy_gaussian_input_generator_pro](h
 - **Job Manager Relay Tag** — tick a box to fill `%oldchk` with a configurable tag (`[prevfile:.chk]` by default) instead of a literal filename; the Job Manager plugin resolves it to the real checkpoint from whichever job you pick when this input is submitted. The tag text is editable and can be saved as the default for new documents
 - **Additional Job (`--Link1--`)** — append a second job that reads the checkpoint (`Geom=Check Guess=Read`) or copies the current geometry
 - **Z-Matrix Output** — emit coordinates as Cartesian, Gaussian Z-matrix, or Z-matrix with a `Variables:` section
+- **Periodic Boundary Conditions** — build the cell from the current molecule (vacuum box), a CIF file, or the CIF Viewer panel via the shared periodic structure panel, and emit the `PBC` keyword with `TV` translation vectors
 - **Interactive Constraints & Scans** — click atoms in the MoleditPy 3D viewer to define ModRedundant freeze/scan lines (distance/angle/dihedral); `Opt=ModRedundant` is added to the route automatically
 - **Tail Templates** — one-click insertion of `ModRedundant`, `Gen`/`GenECP` basis blocks, `$NBO`, connectivity, and `--Link1--` stubs
 - **Syntax Highlighting** — `.gjf` files get colour-coded Link 0 lines, route keywords, and job separators

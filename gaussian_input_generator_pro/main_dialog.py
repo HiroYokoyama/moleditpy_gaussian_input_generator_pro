@@ -35,10 +35,18 @@ from .highlighter import GaussianSyntaxHighlighter
 from .input_loading import (
     InputLoadingMixin,
     checkpoint_geometry,
+    coordinate_units,
     coordinates_for_route,
     write_input,
 )
 from .keyword_builder import GaussianRouteBuilderDialog, parse_modredundant_line
+
+try:
+    from .structure_panel import StructurePanel, find_cif_viewer_widget
+except Exception as _exc:  # shared periodic modules not materialized
+    logging.warning("Periodic structure panel unavailable: %s", _exc)
+    StructurePanel = None
+    find_cif_viewer_widget = None
 from .wheel_guard import install_wheel_guard
 
 # Priority order used for auto-suffix detection (first match wins).
@@ -135,6 +143,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         mark_modified=None,
         get_molecule=None,
         display_molecule=None,
+        context=None,
     ):
         super().__init__(parent)
         self.setWindowTitle(f"{PLUGIN_NAME} v{PLUGIN_VERSION}")
@@ -147,6 +156,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         self.mark_modified = mark_modified
         self.get_molecule = get_molecule
         self.display_molecule = display_molecule
+        self.context = context
         saved_text = (persistent_settings or {}).get("input_text")
         saved_charge_mult = (persistent_settings or {}).get("generated_charge_mult")
         self._text_override = False
@@ -353,6 +363,38 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         coord_layout.addWidget(self.coord_format_combo)
         coord_group.setLayout(coord_layout)
         settings_layout.addWidget(coord_group)
+
+        # --- Periodic Boundary Conditions ---
+        pbc_group = QGroupBox("Periodic Boundary Conditions")
+        pbc_layout = QVBoxLayout()
+        self.pbc_enable = QCheckBox(
+            "Periodic job (PBC keyword + translation vectors)"
+        )
+        self.pbc_enable.toggled.connect(self._sync_pbc_panel)
+        self.pbc_enable.toggled.connect(self.update_preview)
+        pbc_layout.addWidget(self.pbc_enable)
+        self.structure_panel = None
+        if StructurePanel is not None:
+            self.structure_panel = StructurePanel(
+                get_molecule=self._resolve_live_mol,
+                get_cif_viewer=lambda: find_cif_viewer_widget(self.parent()),
+                context=self.context,
+            )
+            self.structure_panel.changed.connect(self.update_preview)
+            pbc_layout.addWidget(self.structure_panel)
+        else:
+            self.pbc_enable.setEnabled(False)
+            self.pbc_enable.setToolTip(
+                "The periodic structure panel is unavailable because the "
+                "shared periodic modules are not installed."
+            )
+        self.pbc_note = QLabel("")
+        self.pbc_note.setWordWrap(True)
+        self.pbc_note.setVisible(False)
+        pbc_layout.addWidget(self.pbc_note)
+        pbc_group.setLayout(pbc_layout)
+        settings_layout.addWidget(pbc_group)
+        self._sync_pbc_panel()
 
         # --- Tail / Additional Input ---
         tail_group = QGroupBox("Tail / Additional Input")
@@ -815,6 +857,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
 
         self._refresh_charge_mult_if_molecule_changed()
         self._update_link1_warning()
+        self._update_pbc_note()
 
         if self.persistent_settings is not None:
             p = self.persistent_settings
@@ -833,6 +876,9 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             p["link1_geom_src"] = self.link1_geom_src.currentText()
             p["link1_tail"] = self.link1_tail_edit.toPlainText()
             p["coord_format"] = self.coord_format_combo.currentText()
+            p["pbc_enabled"] = self.pbc_enable.isChecked()
+            if self.structure_panel is not None:
+                p.update(self.structure_panel.read_settings())
 
         self._current_content = self.generate_input_content()
         if hasattr(self, "input_settings_widget"):
@@ -883,6 +929,11 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                 self.link1_tail_edit.setPlainText(p["link1_tail"])
             if "coord_format" in p:
                 self.coord_format_combo.setCurrentText(p["coord_format"])
+            if "pbc_enabled" in p:
+                self.pbc_enable.setChecked(p["pbc_enabled"])
+            if self.structure_panel is not None:
+                self.structure_panel.apply_settings(p)
+            self._sync_pbc_panel()
             self._update_link1_ui()
         finally:
             self.blockSignals(False)
@@ -929,6 +980,64 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                 base = b
         return base
 
+    # ------------------------------------------------------------------
+    # Periodic boundary conditions
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _route_with_pbc(route_line):
+        """The route line with the PBC keyword, added unless already present."""
+        if re.search(r"\bPBC\b", route_line, re.IGNORECASE):
+            return route_line
+        return route_line + " PBC"
+
+    @staticmethod
+    def _pbc_coord_lines(cell):
+        """Cartesian lines for the cell's atoms, in get_coords_lines() format."""
+        return [
+            f"{atom.element: <4} {atom.cart[0]: >12.6f} "
+            f"{atom.cart[1]: >12.6f} {atom.cart[2]: >12.6f}"
+            for atom in cell.atoms
+        ]
+
+    @staticmethod
+    def _tv_lines(cell, route_line):
+        """Translation-vector lines for the cell's lattice, in the length
+        unit the route selects (Angstrom unless the route sets Units=Bohr)."""
+        length, _angle = coordinate_units(route_line, "gaussian")
+        return [
+            f"TV   {row[0] / length: >12.6f} {row[1] / length: >12.6f} "
+            f"{row[2] / length: >12.6f}"
+            for row in cell.lattice
+        ]
+
+    def _sync_pbc_panel(self):
+        panel = getattr(self, "structure_panel", None)
+        if panel is not None:
+            panel.setEnabled(self.pbc_enable.isChecked())
+
+    def _update_pbc_note(self):
+        pbc = getattr(self, "pbc_enable", None)
+        if pbc is None or not hasattr(self, "pbc_note"):
+            return
+        note = ""
+        if pbc.isChecked() and getattr(self, "structure_panel", None) is not None:
+            source = checkpoint_geometry(self.keywords_edit.toPlainText())
+            if source == "check":
+                note = (
+                    "The geometry comes from the checkpoint file, so the "
+                    "cell is read from the .chk file and no translation "
+                    "vectors are written."
+                )
+            elif source == "allcheck":
+                note = (
+                    "The geometry comes from the checkpoint file, so "
+                    "neither the PBC keyword nor translation vectors are "
+                    "written."
+                )
+        self.pbc_note.setText(note)
+        self.pbc_note.setVisible(bool(note))
+
     def generate_input_content(self):
         """Generates the full content of the input file as a string."""
         charge = self.charge_spin.value()
@@ -961,17 +1070,52 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         route_line = self.keywords_edit.toPlainText().strip()
         if not route_line.startswith("#"):
             route_line = "# " + route_line
+        geometry_source = checkpoint_geometry(route_line)
+
+        cell = None
+        pbc_toggle = getattr(self, "pbc_enable", None)
+        pbc_on = (
+            pbc_toggle is not None
+            and pbc_toggle.isChecked()
+            and getattr(self, "structure_panel", None) is not None
+        )
+        # The cell is built only when a job step actually writes
+        # coordinates from it: a Geom=Check/AllCheck main step reads its
+        # geometry (and cell) from the checkpoint file, so building the
+        # cell for it would only add a failure mode.
+        needs_cell = not geometry_source
+        if pbc_on and not needs_cell:
+            needs_cell = (
+                self.link1_enable.isChecked()
+                and "Copy coordinates" in self.link1_geom_src.currentText()
+                and not checkpoint_geometry(self.link1_route_edit.toPlainText())
+            )
+        if pbc_on and needs_cell:
+            try:
+                cell = self.structure_panel.build_cell()
+            except Exception as exc:
+                if not geometry_source:
+                    return f"# Error generating coordinates: {exc}"
+                cell = None
+            else:
+                self.structure_panel.refresh_summary(cell)
+        if pbc_on and geometry_source != "allcheck":
+            route_line = self._route_with_pbc(route_line)
         lines.append(route_line)
         lines.append("")
 
-        geometry_source = checkpoint_geometry(route_line)
         if geometry_source != "allcheck":
             title = self.comment_edit.text().strip() or "Gaussian Job"
             lines.append(title)
             lines.append("")
             lines.append(f"{charge} {mult}")
 
-        coord_lines = [] if geometry_source else self._get_active_coord_lines()
+        if cell is not None and not geometry_source:
+            coord_lines = self._pbc_coord_lines(cell)
+        elif geometry_source:
+            coord_lines = []
+        else:
+            coord_lines = self._get_active_coord_lines()
         if any("Error" in line for line in coord_lines):
             err = "\n".join(line for line in coord_lines if "Error" in line)
             return f"# Error generating coordinates: {err}"
@@ -980,10 +1124,14 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             if hasattr(self, "coord_format_combo")
             else "Cartesian"
         )
+        if cell is not None:
+            style = "Cartesian"
         if not geometry_source:
             lines.extend(
                 coordinates_for_route(coord_lines, "gaussian", route_line, style)
             )
+            if cell is not None:
+                lines.extend(self._tv_lines(cell, route_line))
         if geometry_source != "allcheck":
             lines.append("")
 
@@ -1020,6 +1168,8 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             if not copy_coords and not link1_source:
                 link1_route += " Geom=Check"
                 link1_source = "check"
+            if cell is not None and link1_source != "allcheck":
+                link1_route = self._route_with_pbc(link1_route)
             link1_lines.append(link1_route)
             link1_lines.append("")
             if link1_source != "allcheck":
@@ -1029,11 +1179,24 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                 link1_lines.append("")
                 link1_lines.append(f"{charge} {mult}")
             if copy_coords and not link1_source:
-                if not coord_lines:
-                    coord_lines = self._get_active_coord_lines()
-                link1_lines.extend(
-                    coordinates_for_route(coord_lines, "gaussian", link1_route, style)
-                )
+                if cell is not None:
+                    link1_lines.extend(
+                        coordinates_for_route(
+                            self._pbc_coord_lines(cell),
+                            "gaussian",
+                            link1_route,
+                            "Cartesian",
+                        )
+                    )
+                    link1_lines.extend(self._tv_lines(cell, link1_route))
+                else:
+                    if not coord_lines:
+                        coord_lines = self._get_active_coord_lines()
+                    link1_lines.extend(
+                        coordinates_for_route(
+                            coord_lines, "gaussian", link1_route, style
+                        )
+                    )
 
             link1_tail = self.link1_tail_edit.toPlainText().strip()
             if link1_tail:

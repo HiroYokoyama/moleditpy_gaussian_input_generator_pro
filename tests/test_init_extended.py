@@ -225,6 +225,7 @@ class TestRunFilenameDetection(_BaseInitTestCase):
                 mark_modified,
                 get_molecule,
                 display_molecule=None,
+                context=None,
             ):
                 captured["filename"] = filename
 

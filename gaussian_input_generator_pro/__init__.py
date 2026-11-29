@@ -4,7 +4,7 @@ import os
 from PySide6.QtWidgets import QMessageBox
 
 PLUGIN_NAME = "Gaussian Input Generator Pro"
-PLUGIN_VERSION = "2.1.7"
+PLUGIN_VERSION = "2.2.0"
 PLUGIN_AUTHOR = "HiroYokoyama"
 
 
@@ -118,6 +118,7 @@ def run(mw, input_file=None):
         mark_modified=_mark_modified,
         get_molecule=_get_molecule,
         display_molecule=_display_molecule,
+        context=_context,
     )
     if _context is not None:
         _context.register_window("dialog", dlg)
