@@ -24,6 +24,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Resolve version
         run: |
@@ -42,6 +44,9 @@ jobs:
         run: |
           git tag "v$VERSION"
           git push origin "v$VERSION"
+
+      - name: Materialize shared periodic modules
+        run: python3 scripts/materialize_shared.py
 
       - name: Build release package
         run: python scripts/release_common.py package --version "$VERSION"
