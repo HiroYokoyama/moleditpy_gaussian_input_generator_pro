@@ -49,6 +49,12 @@ except Exception as _exc:  # shared periodic modules not materialized
     find_cif_viewer_widget = None
 from .wheel_guard import install_wheel_guard
 
+# A Gaussian PBC job is a DFT calculation on every atom in the cell; past
+# this many atoms the input is not a plausible job, only a runaway
+# supercell. (The shared cell model's own 100,000-atom limit stays as the
+# last-resort guard for the other periodic generators.)
+_MAX_PBC_ATOMS = 10_000
+
 # Priority order used for auto-suffix detection (first match wins).
 _AUTO_SUFFIX_RULES = [
     ("-ts", lambda kw: "OPT=(TS" in kw or "OPT=TS" in kw),
@@ -147,7 +153,8 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
     ):
         super().__init__(parent)
         self.setWindowTitle(f"{PLUGIN_NAME} v{PLUGIN_VERSION}")
-        self.resize(1100, 800)
+        self.resize(1240, 860)
+        self.setMinimumSize(1080, 700)
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint)
         self.setSizeGripEnabled(True)
         self.mol = mol
@@ -195,6 +202,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         # --- Left Side: Settings (Scrollable) ---
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
+        scroll_area.setMinimumWidth(580)
         scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
 
         settings_container = QWidget()
@@ -1014,7 +1022,12 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
     def _sync_pbc_panel(self):
         panel = getattr(self, "structure_panel", None)
         if panel is not None:
-            panel.setEnabled(self.pbc_enable.isChecked())
+            checked = self.pbc_enable.isChecked()
+            panel.setEnabled(checked)
+            # Hidden, not just disabled, while off: the panel is most of a
+            # screenful, and leaving it visible squeezed every other group
+            # in the settings column.
+            panel.setVisible(checked)
 
     def _update_pbc_note(self):
         pbc = getattr(self, "pbc_enable", None)
@@ -1098,6 +1111,13 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                     return f"# Error generating coordinates: {exc}"
                 cell = None
             else:
+                if len(cell.atoms) > _MAX_PBC_ATOMS:
+                    return (
+                        "# Error generating coordinates: the cell expands to "
+                        f"{len(cell.atoms)} atoms, over the {_MAX_PBC_ATOMS}-atom "
+                        "limit for a Gaussian PBC input; reduce the supercell "
+                        "repeats."
+                    )
                 self.structure_panel.refresh_summary(cell)
         if pbc_on and geometry_source != "allcheck":
             route_line = self._route_with_pbc(route_line)
