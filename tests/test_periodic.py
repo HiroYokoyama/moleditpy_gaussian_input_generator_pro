@@ -12,6 +12,7 @@ PySide6/RDKit, so sibling stub modules cannot interfere. The whole file
 skips when the host app dependencies are unavailable (bare-pytest CI).
 """
 
+import json
 import os
 import sys
 import types
@@ -227,6 +228,41 @@ class TestPbcMoleculeSource(_PeriodicTestCase):
         extent_x = max(p.x for p in positions) - min(p.x for p in positions)
         expected_bohr = (extent_x + 10.0) / 0.529177210903
         self.assertAlmostEqual(float(tvs[0].split()[1]), expected_bohr, places=3)
+
+
+class TestPbcRecordedCellSource(_PeriodicTestCase):
+    """A molecule carrying a moleditpy_cell record (written by the Cell
+    Editor, an analyzer or the MD suite) supplies its own cell: the panel
+    must not wrap it in a vacuum box."""
+
+    def _recorded_water(self):
+        mol = _make_water()
+        record = {
+            "lattice": [[7.0, 0.0, 0.0], [0.0, 8.0, 0.0], [0.0, 0.0, 9.0]],
+            "origin": [0.0, 0.0, 0.0],
+            "pbc": [True, True, True],
+        }
+        mol.SetProp("moleditpy_cell", json.dumps(record))
+        return mol
+
+    def test_panel_builds_the_recorded_cell_not_a_vacuum_box(self):
+        dlg = self._pbc_dialog(mol=self._recorded_water())
+        cell = dlg.structure_panel.build_cell()
+        self.assertEqual(cell.source, "molecule_cell")
+        self.assertEqual(cell.lengths, (7.0, 8.0, 9.0))
+        self.assertEqual(len(cell.atoms), 3)
+
+    def test_translation_vectors_match_the_record(self):
+        dlg = self._pbc_dialog(mol=self._recorded_water())
+        content = dlg.generate_input_content()
+        self.assertEqual(_route_line(content).split().count("PBC"), 1)
+        tvs = _tv_lines(content)
+        self.assertEqual(len(tvs), 3)
+        for axis, line in enumerate(tvs):
+            values = [float(v) for v in line.split()[1:]]
+            for j, value in enumerate(values):
+                expected = (7.0, 8.0, 9.0)[axis] if j == axis else 0.0
+                self.assertAlmostEqual(value, expected, places=4)
 
 
 class TestPbcCifSource(_PeriodicTestCase):
