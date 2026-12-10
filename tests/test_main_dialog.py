@@ -223,6 +223,9 @@ def _make_dialog(
     oniom_high=None,
     oniom_low="UFF",
     oniom_model=(0, 1),
+    oniom_medium=None,
+    oniom_medium_spec="",
+    oniom_int=(0, 1),
     mol=None,
 ):
     dlg = types.SimpleNamespace()
@@ -249,6 +252,12 @@ def _make_dialog(
     dlg.oniom_model_charge_spin = _Spin(oniom_model[0])
     dlg.oniom_model_mult_spin = _Spin(oniom_model[1])
     dlg.oniom_high = set(oniom_high or set())
+    dlg.oniom_medium = set(oniom_medium or set())
+    dlg.oniom_medium_edit = _LineEdit(oniom_medium_spec)
+    dlg.oniom_options_edit = _LineEdit("")
+    dlg.oniom_int_charge_spin = _Spin(oniom_int[0])
+    dlg.oniom_int_mult_spin = _Spin(oniom_int[1])
+    dlg._oniom_valid_medium = lambda: GaussianSetupDialogPro._oniom_valid_medium(dlg)
     dlg.mol = mol
     dlg._resolve_live_mol = lambda: dlg.mol is not None
     dlg._oniom_valid_high = lambda: GaussianSetupDialogPro._oniom_valid_high(dlg)

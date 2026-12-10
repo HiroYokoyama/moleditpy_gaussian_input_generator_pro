@@ -410,22 +410,39 @@ def parse_input(text, kind, source_path=""):
                     settings.update(charge=pairs[0][0], mult=pairs[0][1])
                     settings["oniom_enabled"] = True
                     settings["oniom_low"] = specs[2]
-                    settings["oniom_model_charge"] = pairs[1][0]
-                    settings["oniom_model_mult"] = pairs[1][1]
+                    settings["oniom_medium"] = specs[1] or ""
+                    # Undo the ONIOM(...) keyword: the panel rebuilds it
+                    # from the High-layer method/basis left in the route.
+                    plain, options = oniom_mod.split_oniom_route(settings["route"])
+                    settings["route"] = plain
+                    settings["oniom_options"] = options
+                    if specs[1] and len(pairs) >= 4:
+                        # real-low, int-medium, int-low, model-high, ...
+                        settings["oniom_int_charge"] = pairs[1][0]
+                        settings["oniom_int_mult"] = pairs[1][1]
+                        model = pairs[3]
+                    elif specs[1]:
+                        settings["oniom_int_charge"] = pairs[1][0]
+                        settings["oniom_int_mult"] = pairs[1][1]
+                        model = pairs[-1]
+                    else:
+                        model = pairs[1]
+                    settings["oniom_model_charge"] = model[0]
+                    settings["oniom_model_mult"] = model[1]
                     high_atoms = []
+                    medium_atoms = []
                     cleaned = []
                     for atom_idx, geo_line in enumerate(geometry_lines[1:]):
                         base, layer, _link = oniom_mod.parse_coord_suffix(geo_line)
                         cleaned.append(base)
-                        if layer in ("H", "M"):
+                        if layer == "H":
                             high_atoms.append(atom_idx)
+                        elif layer == "M":
+                            medium_atoms.append(atom_idx)
                     settings["oniom_high_atoms"] = high_atoms
+                    settings["oniom_medium_atoms"] = medium_atoms
                     coord_source_lines = cleaned
-                    notes.append(
-                        "ONIOM layers were recovered into the ONIOM panel; "
-                        "medium-layer atoms (M) are treated as High layer "
-                        "by the two-layer panel."
-                    )
+                    notes.append("ONIOM layers were recovered into the ONIOM panel.")
             if charge:
                 if not isinstance(charge, bool):
                     settings.update(charge=int(charge[1]), mult=int(charge[2]))

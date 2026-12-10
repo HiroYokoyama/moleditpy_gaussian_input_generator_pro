@@ -195,3 +195,62 @@ def test_parse_input_recovers_oniom_settings():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_apply_layer_click_moves_atoms_between_layers():
+    adjacency = oniom.adjacency_from_bonds(8, BONDS)
+    high, medium = oniom.apply_layer_click(set(), set(), 0, "molecule", adjacency, "H")
+    assert (high, medium) == ({0, 1, 2}, set())
+    high, medium = oniom.apply_layer_click(high, medium, 4, "molecule", adjacency, "M")
+    assert (high, medium) == ({0, 1, 2}, {3, 4, 5, 6, 7})
+    # Picking a High atom into Medium moves it; it is never in both.
+    high, medium = oniom.apply_layer_click(high, medium, 2, "atom", adjacency, "M")
+    assert (high, medium) == ({0, 1}, {2, 3, 4, 5, 6, 7})
+    # Picking atoms already in the target layer returns them to Low.
+    high, medium = oniom.apply_layer_click(high, medium, 2, "atom", adjacency, "M")
+    assert (high, medium) == ({0, 1}, {3, 4, 5, 6, 7})
+
+
+def test_layered_link_specs_puts_links_on_the_lower_layer():
+    bonds = [(0, 1), (1, 2), (2, 3)]
+    layers = {0: "H", 1: "M", 2: "L", 3: "L"}
+    links, conflicts = oniom.layered_link_specs(bonds, layers)
+    # M atom 1 links to H atom 0; L atom 2 links to M atom 1 (1-based).
+    assert links == {1: 1, 2: 2}
+    assert conflicts == []
+    # Two-layer behaviour matches link_specs.
+    two = {0: "H"}
+    assert oniom.layered_link_specs(bonds, two) == oniom.link_specs(bonds, {0})
+
+
+def test_layered_link_specs_reports_two_upward_bonds():
+    # Low atom 2 is bonded to both the High atom 0 and the Medium atom 1.
+    bonds = [(0, 2), (1, 2)]
+    links, conflicts = oniom.layered_link_specs(bonds, {0: "H", 1: "M"})
+    assert links == {}
+    assert conflicts == [2]
+
+
+def test_three_layer_charge_line_has_six_pairs():
+    assert oniom.format_charge_mult_line_3((0, 1), (-1, 2), (1, 2)) == (
+        "0 1 -1 2 -1 2 1 2 1 2 1 2"
+    )
+
+
+def test_split_oniom_route_restores_high_method_and_options():
+    assert oniom.split_oniom_route(
+        "#P ONIOM(B3LYP/6-31G(d):PM6:UFF)=EmbedCharge Opt"
+    ) == (
+        "#P B3LYP/6-31G(d) Opt",
+        "EmbedCharge",
+    )
+    assert oniom.split_oniom_route("#P ONIOM(HF/3-21G:UFF) Opt") == (
+        "#P HF/3-21G Opt",
+        "",
+    )
+    assert oniom.split_oniom_route("#P B3LYP/6-31G(d)") == ("#P B3LYP/6-31G(d)", "")
+    route = oniom.build_oniom_route(
+        "#P B3LYP/6-31G(d) Opt", "UFF", "PM6", "EmbedCharge"
+    )
+    assert route == "#P ONIOM(B3LYP/6-31G(d):PM6:UFF)=EmbedCharge Opt"
+    assert oniom.split_oniom_route(route) == ("#P B3LYP/6-31G(d) Opt", "EmbedCharge")

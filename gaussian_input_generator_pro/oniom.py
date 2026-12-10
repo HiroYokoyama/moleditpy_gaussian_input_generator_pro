@@ -21,6 +21,9 @@ documentation):
   level, model system at the low level. Omitted pairs default to the
   previous pair, so writing all three with the model-low pair equal
   to the model-high pair is explicit but equivalent.
+- A three-layer job carries six pairs: real system at the low level,
+  intermediate system (High + Medium) at the medium and at the low
+  level, model system (High) at the high, medium and low level.
 """
 
 import re
@@ -180,6 +183,67 @@ def region_formal_charge(mol, atoms):
     return sum(mol.GetAtomWithIdx(i).GetFormalCharge() for i in atoms if 0 <= i < n)
 
 
+def apply_layer_click(high, medium, atom_idx, mode, adjacency, target):
+    """Update the High and Medium sets for one 3D pick in a 3-layer job.
+
+    The same toggle as apply_click, aimed at *target* ("H" or "M"): the
+    picked atoms are removed from the target layer when all of them are
+    already in it (they fall back to Low), otherwise they are moved
+    into it -- taken out of the other layer, so an atom is never in
+    two layers. Returns (high, medium) as new sets.
+    """
+    high, medium = set(high), set(medium)
+    if target == LAYER_MEDIUM:
+        own, other = medium, high
+    else:
+        own, other = high, medium
+    if mode == "molecule":
+        picked = connected_group(adjacency, atom_idx)
+    elif 0 <= atom_idx < len(adjacency):
+        picked = {atom_idx}
+    else:
+        picked = set()
+    if picked:
+        if picked <= own:
+            own -= picked
+        else:
+            own |= picked
+            other -= picked
+    return high, medium
+
+
+_LAYER_RANK = {LAYER_LOW: 0, LAYER_MEDIUM: 1, LAYER_HIGH: 2}
+
+
+def layered_link_specs(bonds, layers):
+    """Link-atom specifications for every layer boundary.
+
+    layers maps atom index -> "H"/"M"/"L" (missing atoms are Low). Each
+    bond between two different layers gets an H link atom on the atom
+    of the lower layer, bonded to the 1-based index of the higher-layer
+    atom: L-M and L-H bonds on the Low atom, M-H bonds on the Medium
+    atom. A coordinate line carries one link specification, so an atom
+    with more than one bond to higher layers is returned in conflicts.
+    Returns (links, conflicts) like link_specs().
+    """
+    links = {}
+    conflicts = []
+    for i, j in sorted(bonds):
+        ri = _LAYER_RANK[layers.get(i, LAYER_LOW)]
+        rj = _LAYER_RANK[layers.get(j, LAYER_LOW)]
+        if ri == rj:
+            continue
+        lower, upper = (i, j) if ri < rj else (j, i)
+        if lower in links:
+            if lower not in conflicts:
+                conflicts.append(lower)
+            continue
+        links[lower] = upper + 1
+    for idx in conflicts:
+        del links[idx]
+    return links, sorted(conflicts)
+
+
 def boundary_bonds(bonds, high):
     """Bonds with exactly one end in the High layer.
 
@@ -262,7 +326,7 @@ def find_method_token(tokens):
     return None
 
 
-def build_oniom_route(route, low_spec, medium_spec=None):
+def build_oniom_route(route, low_spec, medium_spec=None, options=""):
     """Return *route* with its method token replaced by ONIOM(...).
 
     The existing method[/basis] token becomes the High layer's model
@@ -281,6 +345,9 @@ def build_oniom_route(route, low_spec, medium_spec=None):
         parts.append(medium_spec.strip())
     parts.append(low_spec.strip())
     tokens[idx] = "ONIOM({})".format(":".join(parts))
+    options = (options or "").strip().lstrip("=").strip()
+    if options:
+        tokens[idx] += "=" + options
     return " ".join(tokens)
 
 
@@ -336,6 +403,49 @@ def parse_oniom_route(route):
     return None
 
 
+def split_oniom_route(route):
+    """Undo build_oniom_route on a loaded route.
+
+    Returns (plain_route, options): the ONIOM(...) keyword is replaced
+    by its High-layer model chemistry, and options is the text after
+    "ONIOM(...)=" (e.g. "EmbedCharge"), or "" when there is none.
+    Returns (route, "") unchanged when the route has no ONIOM keyword.
+    """
+    specs = parse_oniom_route(route)
+    match = re.search(r"oniom\(", route, re.IGNORECASE)
+    if not specs or not match:
+        return route, ""
+    depth = 0
+    end = None
+    for pos in range(match.end() - 1, len(route)):
+        if route[pos] == "(":
+            depth += 1
+        elif route[pos] == ")":
+            depth -= 1
+            if depth == 0:
+                end = pos + 1
+                break
+    if end is None:
+        return route, ""
+    options = ""
+    if end < len(route) and route[end] == "=":
+        depth = 0
+        stop = end + 1
+        while stop < len(route):
+            ch = route[stop]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch.isspace() and depth <= 0:
+                break
+            stop += 1
+        options = route[end + 1 : stop]
+        end = stop
+    plain = route[: match.start()] + specs[0] + route[end:]
+    return plain, options
+
+
 def format_charge_mult_line(real, model_high, model_low=None):
     """Format the three charge/multiplicity pairs of a two-layer job.
 
@@ -345,6 +455,18 @@ def format_charge_mult_line(real, model_high, model_low=None):
     if model_low is None:
         model_low = model_high
     pairs = (real, model_high, model_low)
+    return " ".join(f"{int(c)} {int(m)}" for c, m in pairs)
+
+
+def format_charge_mult_line_3(real, intermediate, model):
+    """Format the six charge/multiplicity pairs of a three-layer job.
+
+    real, intermediate (High + Medium) and model (High) are (charge,
+    multiplicity) pairs. Each system is written at every level it is
+    computed with: real-low, intermediate-medium, intermediate-low,
+    model-high, model-medium, model-low.
+    """
+    pairs = (real, intermediate, intermediate, model, model, model)
     return " ".join(f"{int(c)} {int(m)}" for c, m in pairs)
 
 

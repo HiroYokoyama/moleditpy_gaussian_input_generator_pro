@@ -3,6 +3,15 @@
 Compiled from the GitHub release notes, pull requests and git history. Dates
 are those of the GitHub releases.
 
+## 2.5.1 — 2026-12-10
+
+- **Three-layer ONIOM.** Filling in the new Medium layer model chemistry writes `ONIOM(High:Medium:Low)`. The input gets the six charge/multiplicity pairs in the order the Gaussian manual gives (real-low, intermediate-medium, intermediate-low, model-high, model-medium, model-low), with a new Intermediate system charge/mult. Medium atoms get an `M` suffix. H link atoms go on the lower-layer atom of every boundary: Low next to Medium or High, and Medium next to High. Leaving the Medium field empty keeps the two-layer job.
+- ONIOM options (e.g. `EmbedCharge`) have their own field and are written as `ONIOM(...)=EmbedCharge`.
+- **Loading an ONIOM input works again for regeneration.** In 2.5.0 the loaded route kept its `ONIOM(...)` keyword, so rebuilding the preview stopped with "the route already requests ONIOM". The route now gets back the High-layer method/basis. Medium atoms, the Medium model chemistry, the intermediate charge and the options are restored too, rather than Medium atoms being folded into High.
+- Layers are picked in their own **Assign Layers...** dialog. Picking and the High/Med labels in the 3D view are active only while that dialog is open, as in the host's Move Group dialog. The panel says plainly that you pick the High layer (the model system, usually the QM region), not the MM side, and that every other atom stays Low.
+- **Color by Layer** colors the 3D view (High red, Medium orange, Low blue) with the host's batch color API, and follows later picks. **Reset Colors** removes the colors, which are also removed when the dialog closes.
+- The ONIOM panel moved to the bottom of the settings, just above the Link1 job.
+
 ## 2.5.0 — 2026-12-10
 
 - Two-layer ONIOM: a new panel turns the route's method/basis into the High layer of `ONIOM(High:Low)` and writes the three charge/multiplicity pairs (real system, model system at the high and the low level), an `H` or `L` suffix on every coordinate line, and an H link atom on each Low atom bonded to the High layer, which Gaussian requires to be given explicitly. Loading an ONIOM input restores the panel. A Low atom bonded to two High atoms, PBC, checkpoint geometries and Z-matrix output are refused with a message in the preview. The Link1 step is not converted.
