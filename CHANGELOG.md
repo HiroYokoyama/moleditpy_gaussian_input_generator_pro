@@ -3,6 +3,12 @@
 Compiled from the GitHub release notes, pull requests and git history. Dates
 are those of the GitHub releases.
 
+## 2.5.0 — 2026-12-10
+
+- Two-layer ONIOM: a new panel turns the route's method/basis into the High layer of `ONIOM(High:Low)` and writes the three charge/multiplicity pairs (real system, model system at the high and the low level), an `H` or `L` suffix on every coordinate line, and an H link atom on each Low atom bonded to the High layer, which Gaussian requires to be given explicitly. Loading an ONIOM input restores the panel. A Low atom bonded to two High atoms, PBC, checkpoint geometries and Z-matrix output are refused with a message in the preview. The Link1 step is not converted.
+- The High layer is picked in the 3D view. A click works as in the host's own dialogs: in Molecule mode it adds or removes the clicked atom's whole connected molecule (Move Group), and in Atom mode it adds or removes one atom (Move Selected Atoms). Clicking empty space keeps the selection; Clear empties it.
+- The model-system charge/multiplicity is taken from the main Charge/Mult when ONIOM is first switched on, and the panel shows the formal charge of the High atoms as a check. UFF is the default Low layer; Gaussian assigns its atom types. Amber atom types are not written, and the panel says so.
+
 ## 2.4.0 — 2026-11-30
 
 - The periodic (PBC) panel's molecule source now honours the cell recorded on the molecule itself (its `moleditpy_cell` property, via periodic-shared 1.3.0): a fully periodic recorded cell is used as the cell, instead of a vacuum box built around the molecule.

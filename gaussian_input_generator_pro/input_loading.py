@@ -35,6 +35,27 @@ def write_input(path, text):
             os.unlink(temporary)
 
 
+_ONIOM_MODULE = None
+
+
+def _oniom_module():
+    """Load the sibling oniom.py by path.
+
+    This module is also loaded standalone by tests, outside the
+    package, so a relative import cannot be assumed.
+    """
+    global _ONIOM_MODULE
+    if _ONIOM_MODULE is None:
+        import importlib.util
+
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "oniom.py")
+        spec = importlib.util.spec_from_file_location("gaussian_oniom_core", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _ONIOM_MODULE = module
+    return _ONIOM_MODULE
+
+
 def coordinate_units(route, kind):
     """Length/angle factors from input units to Angstrom/degrees."""
     length, angle = 1.0, 1.0
@@ -379,10 +400,37 @@ def parse_input(text, kind, source_path=""):
         if len(sections) > 2:
             geometry_lines = sections[2].splitlines()
             charge = re.fullmatch(r"\s*(-?\d+)\s+(\d+)\s*", geometry_lines[0])
+            coord_source_lines = geometry_lines[1:]
+            if charge is None and geometry_lines:
+                oniom_mod = _oniom_module()
+                pairs = oniom_mod.parse_charge_mult_pairs(geometry_lines[0])
+                specs = oniom_mod.parse_oniom_route(settings["route"])
+                if pairs and len(pairs) > 1 and specs:
+                    charge = True
+                    settings.update(charge=pairs[0][0], mult=pairs[0][1])
+                    settings["oniom_enabled"] = True
+                    settings["oniom_low"] = specs[2]
+                    settings["oniom_model_charge"] = pairs[1][0]
+                    settings["oniom_model_mult"] = pairs[1][1]
+                    high_atoms = []
+                    cleaned = []
+                    for atom_idx, geo_line in enumerate(geometry_lines[1:]):
+                        base, layer, _link = oniom_mod.parse_coord_suffix(geo_line)
+                        cleaned.append(base)
+                        if layer in ("H", "M"):
+                            high_atoms.append(atom_idx)
+                    settings["oniom_high_atoms"] = high_atoms
+                    coord_source_lines = cleaned
+                    notes.append(
+                        "ONIOM layers were recovered into the ONIOM panel; "
+                        "medium-layer atoms (M) are treated as High layer "
+                        "by the two-layer panel."
+                    )
             if charge:
-                settings.update(charge=int(charge[1]), mult=int(charge[2]))
+                if not isinstance(charge, bool):
+                    settings.update(charge=int(charge[1]), mult=int(charge[2]))
                 try:
-                    rows = cartesian_rows(geometry_lines[1:], gaussian=True)
+                    rows = cartesian_rows(coord_source_lines, gaussian=True)
                 except ValueError:
                     try:
                         rows = internal_rows(
