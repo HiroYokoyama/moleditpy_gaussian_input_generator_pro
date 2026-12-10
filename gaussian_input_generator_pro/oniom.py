@@ -212,6 +212,17 @@ def apply_layer_click(high, medium, atom_idx, mode, adjacency, target):
     return high, medium
 
 
+def assign_atoms_to_layer(high, medium, atoms, target):
+    """Add *atoms* to the *target* layer ("H" or "M"), taking them out of
+    the other one. Used by box selection, which only adds -- as the
+    host's Move Selected Atoms box selection does. Returns (high, medium).
+    """
+    high, medium, atoms = set(high), set(medium), set(atoms)
+    if target == LAYER_MEDIUM:
+        return high - atoms, medium | atoms
+    return high | atoms, medium - atoms
+
+
 _LAYER_RANK = {LAYER_LOW: 0, LAYER_MEDIUM: 1, LAYER_HIGH: 2}
 
 

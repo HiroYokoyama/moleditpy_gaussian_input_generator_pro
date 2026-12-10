@@ -254,3 +254,10 @@ def test_split_oniom_route_restores_high_method_and_options():
     )
     assert route == "#P ONIOM(B3LYP/6-31G(d):PM6:UFF)=EmbedCharge Opt"
     assert oniom.split_oniom_route(route) == ("#P B3LYP/6-31G(d) Opt", "EmbedCharge")
+
+
+def test_assign_atoms_to_layer_only_adds_and_moves():
+    high, medium = oniom.assign_atoms_to_layer({0, 1}, {2}, {1, 2, 3}, "H")
+    assert (high, medium) == ({0, 1, 2, 3}, set())
+    high, medium = oniom.assign_atoms_to_layer({0, 1}, {2}, {1, 4}, "M")
+    assert (high, medium) == ({0}, {1, 2, 4})

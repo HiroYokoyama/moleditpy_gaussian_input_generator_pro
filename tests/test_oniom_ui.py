@@ -206,3 +206,88 @@ class TestOniomPanel(_RealDialogTestCase):
         fresh.oniom_model_charge_spin.setValue(settings["oniom_model_charge"])
         fresh.oniom_model_mult_spin.setValue(settings["oniom_model_mult"])
         assert fresh.generate_input_content() == content
+
+    def _fake_view(self, positions):
+        """A host 3D view stand-in whose display projection is (x, y)."""
+        from unittest.mock import MagicMock
+
+        main_window = MagicMock()
+        v3d = main_window.view_3d_manager
+        v3d.atom_positions_3d = positions
+        renderer = v3d.plotter.renderer
+        state = {}
+        renderer.SetWorldPoint.side_effect = lambda x, y, z, w: state.update(p=(x, y))
+        renderer.GetDisplayPoint.side_effect = lambda: (*state["p"], 0.0)
+        return main_window
+
+    def test_atoms_in_box(self):
+        oniom_dialog_mod = importlib.import_module(
+            f"{main_dialog_mod.__package__}.oniom_dialog"
+        )
+        positions = [(0, 0, 0), (50, 50, 0), (200, 10, 0)]
+        project = lambda p: (p[0], p[1])  # noqa: E731
+        assert oniom_dialog_mod.atoms_in_box(
+            positions, project, (-10, -10, 60, 60)
+        ) == [0, 1]
+        assert oniom_dialog_mod.atoms_in_box(
+            positions, project, (60, 60, -10, -10)
+        ) == [0, 1]
+        # A tiny drag is a click, not a box.
+        assert oniom_dialog_mod.atoms_in_box(positions, project, (0, 0, 5, 5)) is None
+
+    def test_box_selection_adds_to_target_layer(self):
+        import types
+
+        mol = Chem.AddHs(Chem.MolFromSmiles("CC.O"))
+        AllChem.EmbedMolecule(mol, randomSeed=5)
+        n = mol.GetNumAtoms()
+        # Put atom 0 inside the box and everything else far away.
+        positions = [(10, 10, 0)] + [(500 + i, 500, 0) for i in range(1, n)]
+        main_window = self._fake_view(positions)
+        dialog = self.make_dialog(mol=mol)
+        dialog.main_window = main_window
+        dialog.oniom_enable.setChecked(True)
+        layers = self.open_layers(dialog)
+        layers.mode_combo.setCurrentIndex(1)  # Atom mode: just atom 0
+        box = types.SimpleNamespace(viewport=(0, 0, 40, 40))
+        layers.on_rectangle_picked(box)
+        assert dialog.oniom_high == {0}
+        # Box selection only adds: boxing again keeps atom 0.
+        layers.on_rectangle_picked(box)
+        assert dialog.oniom_high == {0}
+        # Molecule mode grows to the whole connected molecule.
+        layers.mode_combo.setCurrentIndex(0)
+        layers.on_rectangle_picked(box)
+        adjacency = oniom_mod.adjacency_from_mol(mol)
+        assert dialog.oniom_high == oniom_mod.connected_group(adjacency, 0)
+        # Into Medium: moved out of High.
+        dialog.oniom_medium_edit.setText("PM6")
+        layers.target_combo.setCurrentIndex(1)
+        layers.mode_combo.setCurrentIndex(1)
+        layers.on_rectangle_picked(box)
+        assert 0 in dialog.oniom_medium and 0 not in dialog.oniom_high
+        # A tiny drag changes nothing.
+        before = (set(dialog.oniom_high), set(dialog.oniom_medium))
+        layers.on_rectangle_picked(types.SimpleNamespace(viewport=(0, 0, 3, 3)))
+        assert (dialog.oniom_high, dialog.oniom_medium) == before
+
+    def test_box_mode_swaps_picker_and_restores_style(self):
+        mol = _make_two_fragments()
+        main_window = self._fake_view([(0, 0, 0)] * mol.GetNumAtoms())
+        dialog = self.make_dialog(mol=mol)
+        dialog.main_window = main_window
+        dialog.oniom_enable.setChecked(True)
+        layers = self.open_layers(dialog)
+        plotter = main_window.view_3d_manager.plotter
+        interactor = plotter.interactor
+        assert layers.picking_enabled
+        original_style = interactor.GetInteractorStyle.return_value
+        layers.box_btn.setChecked(True)
+        interactor.removeEventFilter.assert_called_with(layers)
+        plotter.enable_rectangle_picking.assert_called_once()
+        assert layers.box_btn.text() == "Box Selection: ON"
+        # Closing the dialog leaves box mode and restores the host's style.
+        layers.close()
+        assert not layers.box_btn.isChecked()
+        plotter.disable_picking.assert_called()
+        assert plotter.iren.style is original_style

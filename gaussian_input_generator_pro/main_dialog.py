@@ -1379,6 +1379,30 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         if colored:
             self._apply_atom_colors({idx: None for idx in colored})
 
+    def oniom_assign_box(self, atoms, mode, target):
+        """Box selection from the layer dialog: add the boxed atoms (in
+        molecule mode, their whole molecules) to the target layer."""
+        if not self.oniom_enable.isChecked() or not atoms:
+            return
+        if not self._resolve_live_mol():
+            return
+        n = self.mol.GetNumAtoms()
+        atoms = {i for i in atoms if 0 <= i < n}
+        if mode == "molecule":
+            adjacency = oniom.adjacency_from_mol(self.mol)
+            grown = set()
+            for idx in atoms:
+                if idx not in grown:
+                    grown |= oniom.connected_group(adjacency, idx)
+            atoms = grown
+        if target == oniom.LAYER_MEDIUM and not self._oniom_three_layer():
+            target = oniom.LAYER_HIGH
+        self.oniom_high, self.oniom_medium = oniom.assign_atoms_to_layer(
+            self.oniom_high, self.oniom_medium, atoms, target
+        )
+        self._refresh_oniom_display()
+        self.update_preview()
+
     def oniom_apply_pick(self, atom_idx, mode, target):
         """One pick from the layer dialog (mode "molecule"/"atom", target
         "H"/"M")."""
