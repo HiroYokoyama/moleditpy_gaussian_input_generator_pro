@@ -556,7 +556,8 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         oniom_layout.addWidget(oniom_note)
         self.oniom_body = oniom_body
         oniom_group.setLayout(oniom_layout)
-        settings_layout.addWidget(oniom_group)
+        # Added to the layout further down, just above the Link1 job.
+        self.oniom_group = oniom_group
         self._sync_oniom_panel()
 
         # --- Tail / Additional Input ---
@@ -641,6 +642,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         self.link1_container.setVisible(False)
         link1_outer.addWidget(self.link1_container)
         link1_group.setLayout(link1_outer)
+        settings_layout.addWidget(self.oniom_group)
         settings_layout.addWidget(link1_group)
 
         settings_layout.addStretch()
