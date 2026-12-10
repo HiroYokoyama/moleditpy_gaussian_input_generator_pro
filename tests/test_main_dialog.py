@@ -251,6 +251,7 @@ def _make_dialog(
     dlg.oniom_high = set(oniom_high or set())
     dlg.mol = mol
     dlg._resolve_live_mol = lambda: dlg.mol is not None
+    dlg._oniom_valid_high = lambda: GaussianSetupDialogPro._oniom_valid_high(dlg)
 
     _coords = (
         coords if coords is not None else ["C     0.000000     0.000000     0.000000"]
@@ -660,6 +661,18 @@ class TestGenerateOniom(unittest.TestCase):
         content = dlg.generate_input_content()
         self.assertTrue(content.startswith("# Error"))
         self.assertIn("link atom", content)
+
+    def test_oniom_ignores_high_atoms_beyond_molecule(self):
+        dlg = _make_dialog(
+            coords=self._COORDS,
+            oniom=True,
+            oniom_high={2, 10},
+            mol=_FakeMol(3, self._BONDS),
+        )
+        content = dlg.generate_input_content()
+        self.assertIn("H     2.100000     0.000000     0.000000 H", content)
+        dlg.oniom_high = {10}
+        self.assertTrue(dlg.generate_input_content().startswith("# Error"))
 
     def test_oniom_off_leaves_output_unchanged(self):
         dlg = _make_dialog(coords=self._COORDS, mol=_FakeMol(3, self._BONDS))

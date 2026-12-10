@@ -33,15 +33,74 @@ LAYERS = (LAYER_HIGH, LAYER_MEDIUM, LAYER_LOW)
 # Route tokens that are job keywords rather than a model chemistry.
 # Used to locate the method[/basis] token that ONIOM(...) replaces.
 _NON_METHOD_TOKENS = {
-    "opt", "freq", "sp", "td", "tddft", "irc", "scan", "polar",
-    "nmr", "stable", "guess", "geom", "force", "optfreq", "cphf",
-    "density", "population", "pop", "scrf", "int", "integral",
-    "nosymm", "symmetry", "punch", "field", "charge", "cube",
-    "prop", "ept", "ci", "cis", "volume", "giao",
-    "freqchk", "readfc", "output", "units", "pseudo", "gen", "genecp",
-    "ecp", "chkbasis", "extrabasis", "massage", "counterpoise",
-    "fragment", "temperature", "pressure", "bomd", "admp",
-    "external", "oniom", "embedcharge", "svalue", "micro", "maxstep",
+    "opt",
+    "freq",
+    "sp",
+    "td",
+    "tddft",
+    "irc",
+    "scan",
+    "polar",
+    "nmr",
+    "stable",
+    "guess",
+    "geom",
+    "force",
+    "optfreq",
+    "cphf",
+    "density",
+    "population",
+    "pop",
+    "scrf",
+    "int",
+    "integral",
+    "nosymm",
+    "symmetry",
+    "punch",
+    "field",
+    "charge",
+    "cube",
+    "prop",
+    "ept",
+    "ci",
+    "cis",
+    "volume",
+    "giao",
+    "freqchk",
+    "readfc",
+    "output",
+    "units",
+    "pseudo",
+    "gen",
+    "genecp",
+    "ecp",
+    "chkbasis",
+    "extrabasis",
+    "massage",
+    "counterpoise",
+    "fragment",
+    "temperature",
+    "pressure",
+    "bomd",
+    "admp",
+    "external",
+    "oniom",
+    "embedcharge",
+    "svalue",
+    "micro",
+    "maxstep",
+    "gfinput",
+    "gfprint",
+    "test",
+    "scf",
+    "iop",
+    "restart",
+    "check",
+    "allcheck",
+    "sparse",
+    "nosym",
+    "transformation",
+    "window",
 }
 
 
@@ -58,10 +117,7 @@ def adjacency_from_bonds(n_atoms, bonds):
 
 def adjacency_from_mol(mol):
     """Build an adjacency list from an RDKit-like molecule object."""
-    bonds = [
-        (bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())
-        for bond in mol.GetBonds()
-    ]
+    bonds = [(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()) for bond in mol.GetBonds()]
     return adjacency_from_bonds(mol.GetNumAtoms(), bonds)
 
 
@@ -93,29 +149,35 @@ def connected_group(adjacency, start):
     return visited
 
 
-def apply_click(high, atom_idx, mode, additive, adjacency):
+def apply_click(high, atom_idx, mode, adjacency):
     """Update the High-layer atom set for one 3D pick.
 
-    mode "molecule" selects the clicked atom's connected component;
-    mode "atom" selects the single atom. A plain click replaces the
-    selection (in atom mode, clicking an already selected atom on its
-    own toggles it off); an additive (Shift) click unions the new
-    atoms into the selection, or removes them when every one of them
-    is already selected.
+    Mirrors the host's own 3D selection dialogs, so a click means the
+    same thing here as there:
+
+    - mode "molecule" (Move Group): the click toggles the clicked atom's
+      whole connected component -- added when any of it is unselected,
+      removed when all of it is already selected. Selections
+      accumulate, so several molecules are built up click by click.
+    - mode "atom" (Move Selected Atoms): the click toggles that atom.
     """
     if mode == "molecule":
         picked = connected_group(adjacency, atom_idx)
-    else:
+    elif 0 <= atom_idx < len(adjacency):
         picked = {atom_idx}
+    else:
+        picked = set()
     if not picked:
         return set(high)
-    if additive:
-        if picked <= set(high):
-            return set(high) - picked
-        return set(high) | picked
-    if mode == "atom" and picked == set(high):
-        return set()
-    return set(picked)
+    if picked <= set(high):
+        return set(high) - picked
+    return set(high) | picked
+
+
+def region_formal_charge(mol, atoms):
+    """Sum of the RDKit formal charges of *atoms* (a model-system hint)."""
+    n = mol.GetNumAtoms()
+    return sum(mol.GetAtomWithIdx(i).GetFormalCharge() for i in atoms if 0 <= i < n)
 
 
 def boundary_bonds(bonds, high):
@@ -299,8 +361,7 @@ def parse_charge_mult_pairs(line):
 
 
 _LAYER_TOKEN_RE = re.compile(r"^(H|M|L|High|Medium|Low)$", re.IGNORECASE)
-_LAYER_CANON = {"h": "H", "high": "H", "m": "M", "medium": "M",
-                "l": "L", "low": "L"}
+_LAYER_CANON = {"h": "H", "high": "H", "m": "M", "medium": "M", "l": "L", "low": "L"}
 
 
 def parse_coord_suffix(line):
@@ -338,7 +399,7 @@ def parse_coord_suffix(line):
         return line, None, None
     base = " ".join(parts[:layer_pos])
     link = None
-    trailing = parts[layer_pos + 1:]
+    trailing = parts[layer_pos + 1 :]
     if len(trailing) >= 2 and trailing[1].isdigit():
         link = (trailing[0], int(trailing[1]))
     return base, layer, link

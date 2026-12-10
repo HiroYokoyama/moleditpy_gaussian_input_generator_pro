@@ -412,6 +412,7 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
         oniom_group = QGroupBox("ONIOM")
         oniom_layout = QVBoxLayout()
         self.oniom_enable = QCheckBox("Two-layer ONIOM (main job only)")
+        self.oniom_enable.toggled.connect(self._on_oniom_enable_toggled)
         self.oniom_enable.toggled.connect(self._sync_oniom_panel)
         self.oniom_enable.toggled.connect(self.update_preview)
         oniom_layout.addWidget(self.oniom_enable)
@@ -419,11 +420,14 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
         oniom_body_layout = QFormLayout(oniom_body)
         self.oniom_low_edit = QLineEdit("UFF")
         self.oniom_low_edit.setToolTip(
-            "Model chemistry for the Low layer, e.g. UFF, Amber, PM6 "
-            "or HF/STO-3G. The route's method/basis becomes the High "
-            "layer's model chemistry."
+            "Model chemistry for the Low layer, e.g. UFF, PM6 or "
+            "HF/STO-3G. The route's method/basis becomes the High "
+            "layer's model chemistry. Gaussian assigns UFF and Dreiding "
+            "atom types itself; Amber needs an atom type on every "
+            "coordinate line, which this generator does not write."
         )
         self.oniom_low_edit.textChanged.connect(self.update_preview)
+        self.oniom_low_edit.textChanged.connect(self._refresh_oniom_display)
         oniom_body_layout.addRow("Low layer:", self.oniom_low_edit)
         model_h = QHBoxLayout()
         self.oniom_model_charge_spin = QSpinBox()
@@ -438,6 +442,11 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
         model_h.addWidget(self.oniom_model_mult_spin)
         model_widget = QWidget()
         model_widget.setLayout(model_h)
+        model_widget.setToolTip(
+            "Charge and multiplicity of the model system: the High-layer "
+            "atoms plus their H link atoms. The Charge/Mult at the top are "
+            "the real (whole) system's."
+        )
         oniom_body_layout.addRow("Model system:", model_widget)
         self.oniom_mode_combo = QComboBox()
         self.oniom_mode_combo.addItems(
@@ -456,11 +465,13 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
         pick_widget.setLayout(pick_h)
         oniom_body_layout.addRow("High layer:", pick_widget)
         self.oniom_status = QLabel("High layer: 0 atoms")
+        self.oniom_status.setWordWrap(True)
         oniom_layout.addWidget(oniom_body)
         oniom_layout.addWidget(self.oniom_status)
         oniom_note = QLabel(
-            "Click atoms in the 3D view to assign the High layer; "
-            "Shift+click adds to the selection. Unassigned atoms are "
+            "Click atoms in the 3D view to add them to the High layer; "
+            "clicking a selected one removes it again (as in the host's "
+            "Move Group / Move Selected Atoms). Unassigned atoms are "
             "the Low layer. A Low atom bonded to the High layer gets "
             "an H link atom on its coordinate line, as Gaussian "
             "requires link atoms to be specified explicitly."
@@ -1013,7 +1024,13 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
             if "pbc_enabled" in p:
                 self.pbc_enable.setChecked(p["pbc_enabled"])
             if "oniom_enabled" in p:
-                self.oniom_enable.setChecked(bool(p["oniom_enabled"]))
+                self._restoring_oniom = True
+                try:
+                    self.oniom_enable.setChecked(bool(p["oniom_enabled"]))
+                finally:
+                    self._restoring_oniom = False
+                if "oniom_model_charge" in p or "oniom_model_mult" in p:
+                    self._oniom_model_seeded = True
             if "oniom_low" in p:
                 self.oniom_low_edit.setText(str(p["oniom_low"]))
             if "oniom_high_atoms" in p:
@@ -1159,11 +1176,33 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
         ) is not None and self.oniom_pick_btn.isChecked():
             self.oniom_pick_btn.setChecked(False)
 
+    def _on_oniom_enable_toggled(self, checked):
+        """Seed the model-system charge/mult from the real-system spins the
+        first time ONIOM is switched on, so a neutral closed-shell job is
+        right without touching them."""
+        if not checked or getattr(self, "_oniom_model_seeded", False):
+            return
+        if getattr(self, "_restoring_oniom", False):
+            return
+        self._oniom_model_seeded = True
+        self.oniom_model_charge_spin.setValue(self.charge_spin.value())
+        self.oniom_model_mult_spin.setValue(self.mult_spin.value())
+
     def _on_oniom_pick_toggled(self, checked):
         if checked:
             self._resolve_live_mol()
             self.enable_picking()
         else:
+            self.disable_picking()
+        self._refresh_oniom_display()
+
+    def _stop_oniom_picking(self):
+        """Detach the ONIOM picker from the host's 3D view and remove its
+        labels; a filter left installed would outlive the dialog."""
+        btn = getattr(self, "oniom_pick_btn", None)
+        if btn is not None and btn.isChecked():
+            btn.setChecked(False)
+        if getattr(self, "picking_enabled", False):
             self.disable_picking()
 
     def _on_oniom_clear(self):
@@ -1185,26 +1224,57 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
             self.oniom_high,
             atom_idx,
             mode,
-            bool(getattr(self, "last_pick_additive", False)),
             oniom.adjacency_from_mol(self.mol),
         )
         self._refresh_oniom_display()
         self.update_preview()
 
+    def _oniom_valid_high(self):
+        """High-layer atoms that exist in the current molecule."""
+        if not self._resolve_live_mol():
+            return set()
+        n = self.mol.GetNumAtoms()
+        return {i for i in self.oniom_high if 0 <= i < n}
+
+    def clear_selection(self):
+        """A click on empty space in the 3D view (the picking mixin calls
+        this). Like the host's Move Group dialog, it keeps the High layer:
+        only the Clear button empties it."""
+
     def _refresh_oniom_display(self):
         count = len(self.oniom_high)
         text = f"High layer: {count} atoms"
         if count and self._resolve_live_mol():
-            bonds = oniom.boundary_bonds(
-                oniom.bonds_from_mol(self.mol), self.oniom_high
-            )
+            n = self.mol.GetNumAtoms()
+            valid = {i for i in self.oniom_high if 0 <= i < n}
+            if len(valid) != count:
+                text += (
+                    f" ({count - len(valid)} beyond the molecule's {n} "
+                    "atoms are ignored)"
+                )
+            bonds = oniom.boundary_bonds(oniom.bonds_from_mol(self.mol), valid)
             if bonds:
                 text += f", {len(bonds)} boundary bond(s)"
-        self.oniom_status.setText(text)
-        try:
-            self.show_atom_labels_for(
-                [(idx, "H") for idx in sorted(self.oniom_high)]
+            text += (
+                "; formal charge of the High atoms: "
+                f"{oniom.region_formal_charge(self.mol, valid):+d}"
             )
+        if "amber" in self.oniom_low_edit.text().lower():
+            text += (
+                ". Note: Amber needs atom types on every coordinate line, "
+                "which are not written; add them by hand or use UFF"
+            )
+        self.oniom_status.setText(text)
+        if not getattr(self, "picking_enabled", False):
+            return
+        try:
+            if self.oniom_high:
+                # "High", not "H": a bare H label reads as hydrogen.
+                self.show_atom_labels_for(
+                    [(idx, "High") for idx in sorted(self.oniom_high)]
+                )
+            else:
+                self.clear_selection_labels()
         except Exception as exc:
             logging.warning("ONIOM atom labels failed: %s", exc)
 
@@ -1264,7 +1334,7 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
                     "# Error generating coordinates: ONIOM needs "
                     "explicit coordinates, not a checkpoint geometry."
                 )
-            if not self.oniom_high:
+            if not self._oniom_valid_high():
                 return (
                     "# Error generating coordinates: ONIOM is enabled "
                     "but no atoms are assigned to the High layer; use "
@@ -1290,7 +1360,8 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
                     "molecule to assign layers to."
                 )
             bonds = oniom.bonds_from_mol(self.mol)
-            oniom_links, conflicts = oniom.link_specs(bonds, self.oniom_high)
+            high = self._oniom_valid_high()
+            oniom_links, conflicts = oniom.link_specs(bonds, high)
             if conflicts:
                 names = ", ".join(str(i + 1) for i in conflicts)
                 return (
@@ -1300,7 +1371,7 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
                     "link atom; adjust the layer boundary."
                 )
             oniom_layers = {
-                i: ("H" if i in self.oniom_high else "L")
+                i: ("H" if i in high else "L")
                 for i in range(self.mol.GetNumAtoms())
             }
         # The cell is built only when a job step actually writes
@@ -1478,6 +1549,9 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
 
     def open_keyword_builder(self):
         self._resolve_live_mol()
+        # The builder picks atoms in the same 3D view (ModRedundant);
+        # two pickers on one view would both act on every click.
+        self._stop_oniom_picking()
         if (
             getattr(self, "builder_dialog", None) is not None
             and self.builder_dialog is not None
@@ -1906,7 +1980,7 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
         # After the question, not before: cancelling the close used to leave the
         # builder window already shut behind a dialog that stayed open.
         self._close_builder()
-        self.disable_picking()
+        self._stop_oniom_picking()
         # Accepted rather than delegated: QDialog's own closeEvent calls
         # reject(), which now asks the same question again.
         event.accept()
@@ -1962,6 +2036,7 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
 
     def accept(self):
         self._close_builder()
+        self._stop_oniom_picking()
         super().accept()
 
     def reject(self):
@@ -1972,6 +2047,7 @@ class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
         if not self._confirm_discard():
             return
         self._close_builder()
+        self._stop_oniom_picking()
         super().reject()
 
     def keyPressEvent(self, event):

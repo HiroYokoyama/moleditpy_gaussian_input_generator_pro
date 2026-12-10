@@ -4,11 +4,6 @@ from PySide6 import QtCore
 from PySide6.QtCore import Qt
 
 try:
-    from PySide6.QtWidgets import QApplication
-except ImportError:  # stubbed Qt in headless test environments
-    QApplication = None
-
-try:
     import numpy as np
 except ImportError:  # numpy always ships with the host app; absent only in
     np = None  # minimal headless test environments
@@ -21,7 +16,6 @@ class Dialog3DPickingMixin:
     def __init__(self):
         self.picking_enabled = False
         self.selection_labels = []
-        self.last_pick_additive = False
 
     def eventFilter(self, obj, event):
         v3d = getattr(self.main_window, "view_3d_manager", None)
@@ -48,11 +42,6 @@ class Dialog3DPickingMixin:
                     distances = np.linalg.norm(atom_positions - picked_position, axis=1)
                     closest_atom_idx = np.argmin(distances)
                     if 0 <= closest_atom_idx < self.mol.GetNumAtoms():
-                        self.last_pick_additive = bool(
-                            QApplication is not None
-                            and QApplication.keyboardModifiers()
-                            & Qt.KeyboardModifier.ShiftModifier
-                        )
                         self.on_atom_picked(int(closest_atom_idx))
                         self._mouse_press_pos = None
                         return True

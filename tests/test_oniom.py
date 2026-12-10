@@ -6,9 +6,7 @@ import os
 import pytest
 
 _REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
-_MODULE_PATH = os.path.join(
-    _REPO_ROOT, "gaussian_input_generator_pro", "oniom.py"
-)
+_MODULE_PATH = os.path.join(_REPO_ROOT, "gaussian_input_generator_pro", "oniom.py")
 _spec = importlib.util.spec_from_file_location("_oniom_under_test", _MODULE_PATH)
 oniom = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(oniom)
@@ -26,30 +24,29 @@ def test_connected_group_selects_whole_molecule():
     assert oniom.connected_group(adjacency, 99) == set()
 
 
-def test_apply_click_molecule_mode_replaces_and_adds():
+def test_apply_click_molecule_mode_toggles_groups_like_move_group():
     adjacency = oniom.adjacency_from_bonds(8, BONDS)
-    high = oniom.apply_click(set(), 0, "molecule", False, adjacency)
+    high = oniom.apply_click(set(), 0, "molecule", adjacency)
     assert high == {0, 1, 2}
-    # Plain click on the other molecule replaces the selection.
-    high = oniom.apply_click(high, 4, "molecule", False, adjacency)
-    assert high == {3, 4, 5, 6, 7}
-    # Shift+click adds a whole molecule, and removes it when repeated.
-    high = oniom.apply_click(high, 0, "molecule", True, adjacency)
+    # A second molecule accumulates rather than replacing the first.
+    high = oniom.apply_click(high, 4, "molecule", adjacency)
     assert high == {0, 1, 2, 3, 4, 5, 6, 7}
-    high = oniom.apply_click(high, 1, "molecule", True, adjacency)
+    # Clicking a fully selected molecule removes it again.
+    high = oniom.apply_click(high, 1, "molecule", adjacency)
     assert high == {3, 4, 5, 6, 7}
+    # A partly selected molecule is completed, not removed.
+    assert oniom.apply_click({0}, 2, "molecule", adjacency) == {0, 1, 2}
 
 
 def test_apply_click_atom_mode_toggles_single_atoms():
     adjacency = oniom.adjacency_from_bonds(8, BONDS)
-    high = oniom.apply_click(set(), 3, "atom", False, adjacency)
+    high = oniom.apply_click(set(), 3, "atom", adjacency)
     assert high == {3}
-    high = oniom.apply_click(high, 3, "atom", False, adjacency)
-    assert high == set()
-    high = oniom.apply_click({3}, 4, "atom", True, adjacency)
+    high = oniom.apply_click(high, 4, "atom", adjacency)
     assert high == {3, 4}
-    high = oniom.apply_click(high, 4, "atom", True, adjacency)
-    assert high == {3}
+    high = oniom.apply_click(high, 3, "atom", adjacency)
+    assert high == {4}
+    assert oniom.apply_click({4}, 99, "atom", adjacency) == {4}
 
 
 def test_boundary_bonds_and_link_specs():
@@ -79,10 +76,7 @@ def test_build_oniom_route_replaces_method_token():
         "# ONIOM(HF/STO-3G:PM6) SP"
     )
     assert oniom.build_oniom_route("#P Opt Freq", "UFF") is None
-    assert (
-        oniom.build_oniom_route("#P ONIOM(HF/6-31G(d):UFF) Opt", "UFF")
-        is None
-    )
+    assert oniom.build_oniom_route("#P ONIOM(HF/6-31G(d):UFF) Opt", "UFF") is None
 
 
 def test_parse_oniom_route_handles_basis_parentheses():
@@ -101,9 +95,7 @@ def test_parse_oniom_route_handles_basis_parentheses():
 
 def test_charge_mult_line_three_pairs():
     assert oniom.format_charge_mult_line((0, 1), (-1, 2)) == "0 1 -1 2 -1 2"
-    assert oniom.format_charge_mult_line((0, 1), (0, 1), (1, 1)) == (
-        "0 1 0 1 1 1"
-    )
+    assert oniom.format_charge_mult_line((0, 1), (0, 1), (1, 1)) == ("0 1 0 1 1 1")
     assert oniom.parse_charge_mult_pairs("0 1 0 1 0 1") == [
         (0, 1),
         (0, 1),
@@ -167,12 +159,8 @@ def test_generated_block_matches_gaussian_manual_example_shape():
 
 
 def _load_input_loading():
-    path = os.path.join(
-        _REPO_ROOT, "gaussian_input_generator_pro", "input_loading.py"
-    )
-    spec = importlib.util.spec_from_file_location(
-        "_input_loading_under_test", path
-    )
+    path = os.path.join(_REPO_ROOT, "gaussian_input_generator_pro", "input_loading.py")
+    spec = importlib.util.spec_from_file_location("_input_loading_under_test", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
