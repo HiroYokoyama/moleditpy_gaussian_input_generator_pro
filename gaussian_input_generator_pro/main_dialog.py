@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 from rdkit import Chem
 from rdkit.Chem import rdMolTransforms
 
-from . import PLUGIN_NAME, PLUGIN_VERSION, SETTINGS_FILE, cluster_link
+from . import PLUGIN_NAME, PLUGIN_VERSION, SETTINGS_FILE, cluster_link, oniom
 from .constants import TAIL_TEMPLATES
 from .highlighter import GaussianSyntaxHighlighter
 from .input_loading import (
@@ -40,6 +40,7 @@ from .input_loading import (
     write_input,
 )
 from .keyword_builder import GaussianRouteBuilderDialog, parse_modredundant_line
+from .mixins import Dialog3DPickingMixin
 
 try:
     from .structure_panel import StructurePanel, find_cif_viewer_widget
@@ -134,7 +135,7 @@ def _charge_signature(mol):
     )
 
 
-class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
+class GaussianSetupDialogPro(Dialog3DPickingMixin, QDialog, InputLoadingMixin):
     INPUT_KIND = "gaussian"
     """
     Gaussian Input Generator Pro
@@ -151,7 +152,10 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         display_molecule=None,
         context=None,
     ):
-        super().__init__(parent)
+        QDialog.__init__(self, parent)
+        Dialog3DPickingMixin.__init__(self)
+        self.main_window = parent
+        self.oniom_high = set()
         self.setWindowTitle(f"{PLUGIN_NAME} v{PLUGIN_VERSION}")
         self.resize(1240, 860)
         self.setMinimumSize(1080, 700)
@@ -403,6 +407,70 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         pbc_group.setLayout(pbc_layout)
         settings_layout.addWidget(pbc_group)
         self._sync_pbc_panel()
+
+        # --- ONIOM ---
+        oniom_group = QGroupBox("ONIOM")
+        oniom_layout = QVBoxLayout()
+        self.oniom_enable = QCheckBox("Two-layer ONIOM (main job only)")
+        self.oniom_enable.toggled.connect(self._sync_oniom_panel)
+        self.oniom_enable.toggled.connect(self.update_preview)
+        oniom_layout.addWidget(self.oniom_enable)
+        oniom_body = QWidget()
+        oniom_body_layout = QFormLayout(oniom_body)
+        self.oniom_low_edit = QLineEdit("UFF")
+        self.oniom_low_edit.setToolTip(
+            "Model chemistry for the Low layer, e.g. UFF, Amber, PM6 "
+            "or HF/STO-3G. The route's method/basis becomes the High "
+            "layer's model chemistry."
+        )
+        self.oniom_low_edit.textChanged.connect(self.update_preview)
+        oniom_body_layout.addRow("Low layer:", self.oniom_low_edit)
+        model_h = QHBoxLayout()
+        self.oniom_model_charge_spin = QSpinBox()
+        self.oniom_model_charge_spin.setRange(-10, 10)
+        self.oniom_model_charge_spin.valueChanged.connect(self.update_preview)
+        self.oniom_model_mult_spin = QSpinBox()
+        self.oniom_model_mult_spin.setRange(1, 10)
+        self.oniom_model_mult_spin.valueChanged.connect(self.update_preview)
+        model_h.addWidget(QLabel("Charge:"))
+        model_h.addWidget(self.oniom_model_charge_spin)
+        model_h.addWidget(QLabel("Mult:"))
+        model_h.addWidget(self.oniom_model_mult_spin)
+        model_widget = QWidget()
+        model_widget.setLayout(model_h)
+        oniom_body_layout.addRow("Model system:", model_widget)
+        self.oniom_mode_combo = QComboBox()
+        self.oniom_mode_combo.addItems(
+            ["Molecule (connected group)", "Atom (single atom)"]
+        )
+        oniom_body_layout.addRow("Pick mode:", self.oniom_mode_combo)
+        pick_h = QHBoxLayout()
+        self.oniom_pick_btn = QPushButton("Pick High-Layer Atoms")
+        self.oniom_pick_btn.setCheckable(True)
+        self.oniom_pick_btn.toggled.connect(self._on_oniom_pick_toggled)
+        pick_h.addWidget(self.oniom_pick_btn)
+        self.oniom_clear_btn = QPushButton("Clear")
+        self.oniom_clear_btn.clicked.connect(self._on_oniom_clear)
+        pick_h.addWidget(self.oniom_clear_btn)
+        pick_widget = QWidget()
+        pick_widget.setLayout(pick_h)
+        oniom_body_layout.addRow("High layer:", pick_widget)
+        self.oniom_status = QLabel("High layer: 0 atoms")
+        oniom_layout.addWidget(oniom_body)
+        oniom_layout.addWidget(self.oniom_status)
+        oniom_note = QLabel(
+            "Click atoms in the 3D view to assign the High layer; "
+            "Shift+click adds to the selection. Unassigned atoms are "
+            "the Low layer. A Low atom bonded to the High layer gets "
+            "an H link atom on its coordinate line, as Gaussian "
+            "requires link atoms to be specified explicitly."
+        )
+        oniom_note.setWordWrap(True)
+        oniom_layout.addWidget(oniom_note)
+        self.oniom_body = oniom_body
+        oniom_group.setLayout(oniom_layout)
+        settings_layout.addWidget(oniom_group)
+        self._sync_oniom_panel()
 
         # --- Tail / Additional Input ---
         tail_group = QGroupBox("Tail / Additional Input")
@@ -885,6 +953,11 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             p["link1_tail"] = self.link1_tail_edit.toPlainText()
             p["coord_format"] = self.coord_format_combo.currentText()
             p["pbc_enabled"] = self.pbc_enable.isChecked()
+            p["oniom_enabled"] = self.oniom_enable.isChecked()
+            p["oniom_low"] = self.oniom_low_edit.text()
+            p["oniom_high_atoms"] = sorted(self.oniom_high)
+            p["oniom_model_charge"] = self.oniom_model_charge_spin.value()
+            p["oniom_model_mult"] = self.oniom_model_mult_spin.value()
             if self.structure_panel is not None:
                 p.update(self.structure_panel.read_settings())
 
@@ -939,6 +1012,28 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                 self.coord_format_combo.setCurrentText(p["coord_format"])
             if "pbc_enabled" in p:
                 self.pbc_enable.setChecked(p["pbc_enabled"])
+            if "oniom_enabled" in p:
+                self.oniom_enable.setChecked(bool(p["oniom_enabled"]))
+            if "oniom_low" in p:
+                self.oniom_low_edit.setText(str(p["oniom_low"]))
+            if "oniom_high_atoms" in p:
+                restored = set()
+                for value in p["oniom_high_atoms"]:
+                    try:
+                        restored.add(int(value))
+                    except (TypeError, ValueError):
+                        continue
+                self.oniom_high = restored
+                self._refresh_oniom_display()
+            if "oniom_model_charge" in p:
+                self._restore_spin_value(
+                    self.oniom_model_charge_spin, p["oniom_model_charge"]
+                )
+            if "oniom_model_mult" in p:
+                self._restore_spin_value(
+                    self.oniom_model_mult_spin, p["oniom_model_mult"]
+                )
+            self._sync_oniom_panel()
             if self.structure_panel is not None:
                 self.structure_panel.apply_settings(p)
             self._sync_pbc_panel()
@@ -1051,6 +1146,68 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         self.pbc_note.setText(note)
         self.pbc_note.setVisible(bool(note))
 
+    # ------------------------------------------------------------------
+    # ONIOM
+    # ------------------------------------------------------------------
+
+    def _sync_oniom_panel(self):
+        body = getattr(self, "oniom_body", None)
+        if body is not None:
+            body.setVisible(self.oniom_enable.isChecked())
+        if not self.oniom_enable.isChecked() and getattr(
+            self, "oniom_pick_btn", None
+        ) is not None and self.oniom_pick_btn.isChecked():
+            self.oniom_pick_btn.setChecked(False)
+
+    def _on_oniom_pick_toggled(self, checked):
+        if checked:
+            self._resolve_live_mol()
+            self.enable_picking()
+        else:
+            self.disable_picking()
+
+    def _on_oniom_clear(self):
+        self.oniom_high = set()
+        self._refresh_oniom_display()
+        self.update_preview()
+
+    def on_atom_picked(self, atom_idx):
+        if not self.oniom_enable.isChecked():
+            return
+        if not self.oniom_pick_btn.isChecked():
+            return
+        if not self._resolve_live_mol():
+            return
+        mode = (
+            "molecule" if self.oniom_mode_combo.currentIndex() == 0 else "atom"
+        )
+        self.oniom_high = oniom.apply_click(
+            self.oniom_high,
+            atom_idx,
+            mode,
+            bool(getattr(self, "last_pick_additive", False)),
+            oniom.adjacency_from_mol(self.mol),
+        )
+        self._refresh_oniom_display()
+        self.update_preview()
+
+    def _refresh_oniom_display(self):
+        count = len(self.oniom_high)
+        text = f"High layer: {count} atoms"
+        if count and self._resolve_live_mol():
+            bonds = oniom.boundary_bonds(
+                oniom.bonds_from_mol(self.mol), self.oniom_high
+            )
+            if bonds:
+                text += f", {len(bonds)} boundary bond(s)"
+        self.oniom_status.setText(text)
+        try:
+            self.show_atom_labels_for(
+                [(idx, "H") for idx in sorted(self.oniom_high)]
+            )
+        except Exception as exc:
+            logging.warning("ONIOM atom labels failed: %s", exc)
+
     def generate_input_content(self):
         """Generates the full content of the input file as a string."""
         charge = self.charge_spin.value()
@@ -1092,6 +1249,60 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             and pbc_toggle.isChecked()
             and getattr(self, "structure_panel", None) is not None
         )
+        oniom_toggle = getattr(self, "oniom_enable", None)
+        oniom_on = oniom_toggle is not None and oniom_toggle.isChecked()
+        oniom_layers = None
+        oniom_links = {}
+        if oniom_on:
+            if pbc_on:
+                return (
+                    "# Error generating coordinates: ONIOM and PBC "
+                    "cannot be combined in one job."
+                )
+            if geometry_source:
+                return (
+                    "# Error generating coordinates: ONIOM needs "
+                    "explicit coordinates, not a checkpoint geometry."
+                )
+            if not self.oniom_high:
+                return (
+                    "# Error generating coordinates: ONIOM is enabled "
+                    "but no atoms are assigned to the High layer; use "
+                    "Pick High-Layer Atoms in the ONIOM panel."
+                )
+            low_spec = self.oniom_low_edit.text().strip()
+            if not low_spec:
+                return (
+                    "# Error generating coordinates: the ONIOM Low "
+                    "layer model chemistry is empty."
+                )
+            oniom_route = oniom.build_oniom_route(route_line, low_spec)
+            if oniom_route is None:
+                return (
+                    "# Error generating coordinates: the route already "
+                    "requests ONIOM, or no method/basis token was found "
+                    "to use as the ONIOM High layer."
+                )
+            route_line = oniom_route
+            if not self._resolve_live_mol():
+                return (
+                    "# Error generating coordinates: ONIOM needs a "
+                    "molecule to assign layers to."
+                )
+            bonds = oniom.bonds_from_mol(self.mol)
+            oniom_links, conflicts = oniom.link_specs(bonds, self.oniom_high)
+            if conflicts:
+                names = ", ".join(str(i + 1) for i in conflicts)
+                return (
+                    "# Error generating coordinates: Low-layer atom(s) "
+                    f"{names} are bonded to more than one High-layer "
+                    "atom, but a coordinate line can carry only one "
+                    "link atom; adjust the layer boundary."
+                )
+            oniom_layers = {
+                i: ("H" if i in self.oniom_high else "L")
+                for i in range(self.mol.GetNumAtoms())
+            }
         # The cell is built only when a job step actually writes
         # coordinates from it: a Geom=Check/AllCheck main step reads its
         # geometry (and cell) from the checkpoint file, so building the
@@ -1128,7 +1339,18 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             title = self.comment_edit.text().strip() or "Gaussian Job"
             lines.append(title)
             lines.append("")
-            lines.append(f"{charge} {mult}")
+            if oniom_on:
+                lines.append(
+                    oniom.format_charge_mult_line(
+                        (charge, mult),
+                        (
+                            self.oniom_model_charge_spin.value(),
+                            self.oniom_model_mult_spin.value(),
+                        ),
+                    )
+                )
+            else:
+                lines.append(f"{charge} {mult}")
 
         if cell is not None and not geometry_source:
             coord_lines = self._pbc_coord_lines(cell)
@@ -1146,6 +1368,16 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         )
         if cell is not None:
             style = "Cartesian"
+        if oniom_on and not geometry_source:
+            if not style.startswith("Cartesian"):
+                return (
+                    "# Error generating coordinates: ONIOM layer "
+                    "suffixes need Cartesian coordinates; switch the "
+                    "Coordinate Format to Cartesian (XYZ)."
+                )
+            coord_lines = oniom.decorate_coord_lines(
+                coord_lines, oniom_layers, oniom_links
+            )
         if not geometry_source:
             lines.extend(
                 coordinates_for_route(coord_lines, "gaussian", route_line, style)
@@ -1674,6 +1906,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         # After the question, not before: cancelling the close used to leave the
         # builder window already shut behind a dialog that stayed open.
         self._close_builder()
+        self.disable_picking()
         # Accepted rather than delegated: QDialog's own closeEvent calls
         # reject(), which now asks the same question again.
         event.accept()
