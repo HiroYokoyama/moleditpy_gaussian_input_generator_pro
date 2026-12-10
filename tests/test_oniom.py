@@ -238,12 +238,19 @@ def test_three_layer_charge_line_has_six_pairs():
 
 
 def test_split_oniom_route_restores_high_method_and_options():
-    assert oniom.split_oniom_route("#P ONIOM(B3LYP/6-31G(d):PM6:UFF)=EmbedCharge Opt") == (
+    assert oniom.split_oniom_route(
+        "#P ONIOM(B3LYP/6-31G(d):PM6:UFF)=EmbedCharge Opt"
+    ) == (
         "#P B3LYP/6-31G(d) Opt",
         "EmbedCharge",
     )
-    assert oniom.split_oniom_route("#P ONIOM(HF/3-21G:UFF) Opt") == ("#P HF/3-21G Opt", "")
+    assert oniom.split_oniom_route("#P ONIOM(HF/3-21G:UFF) Opt") == (
+        "#P HF/3-21G Opt",
+        "",
+    )
     assert oniom.split_oniom_route("#P B3LYP/6-31G(d)") == ("#P B3LYP/6-31G(d)", "")
-    route = oniom.build_oniom_route("#P B3LYP/6-31G(d) Opt", "UFF", "PM6", "EmbedCharge")
+    route = oniom.build_oniom_route(
+        "#P B3LYP/6-31G(d) Opt", "UFF", "PM6", "EmbedCharge"
+    )
     assert route == "#P ONIOM(B3LYP/6-31G(d):PM6:UFF)=EmbedCharge Opt"
     assert oniom.split_oniom_route(route) == ("#P B3LYP/6-31G(d) Opt", "EmbedCharge")

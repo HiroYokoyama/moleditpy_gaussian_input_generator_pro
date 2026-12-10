@@ -440,7 +440,7 @@ def split_oniom_route(route):
             elif ch.isspace() and depth <= 0:
                 break
             stop += 1
-        options = route[end + 1:stop]
+        options = route[end + 1 : stop]
         end = stop
     plain = route[: match.start()] + specs[0] + route[end:]
     return plain, options
