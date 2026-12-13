@@ -3,6 +3,10 @@
 Compiled from the GitHub release notes, pull requests and git history. Dates
 are those of the GitHub releases.
 
+## 2.5.3 — 2026-12-14
+
+- Added `CITATION.cff` naming Hiromichi Yokoyama as the sole author, so the Zenodo record for this release carries correct creator metadata. Metadata only; no functional changes.
+
 ## 2.5.2 — 2026-12-10
 
 - **Box selection** in the Assign Layers dialog, as in the host's Move Selected Atoms. With **Box Selection: ON**, dragging a rectangle in the 3D view adds every atom inside it to the layer chosen in Assign to. In Molecule mode it adds their whole molecules, and atoms move out of the other layer. Like the host's, a box only adds. A drag too small to be a box is ignored, so the layers are kept. While box mode is on, the click picker is detached so that the press starting a drag is not taken as a click. Turning it off, or closing the dialog, restores the host's interactor style.
