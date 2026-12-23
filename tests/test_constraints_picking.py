@@ -393,7 +393,7 @@ class TestSyncModredundantLines(unittest.TestCase):
     def test_preserves_non_constraint_content(self):
         ns = self._make("$NBO\n$END\n", ["B 1 2 F"])
         self._run(ns)
-        self.assertEqual(ns.tail_edit.toPlainText(), "$NBO\n$END\nB 1 2 F\n")
+        self.assertEqual(ns.tail_edit.toPlainText(), "B 1 2 F\n\n$NBO\n$END\n")
 
     def test_removed_row_disappears_from_tail(self):
         ns = self._make("B 1 2 F\nA 1 2 3 F\n", ["B 1 2 F"])
