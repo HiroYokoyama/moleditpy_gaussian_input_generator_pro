@@ -291,3 +291,43 @@ class TestOniomPanel(_RealDialogTestCase):
         assert not layers.box_btn.isChecked()
         plotter.disable_picking.assert_called()
         assert plotter.iren.style is original_style
+
+    def test_layers_are_refused_after_the_atoms_changed(self):
+        mol = _make_two_fragments()
+        state = {}
+        dialog = self.make_dialog(mol=mol, persistent_settings=state)
+        dialog.oniom_enable.setChecked(True)
+        dialog.oniom_apply_pick(0, "molecule", "H")
+        before = dialog.generate_input_content()
+        assert not before.startswith("# Error")
+        edited = Chem.RWMol(mol)
+        edited.RemoveAtom(3)
+        dialog.mol = edited.GetMol()
+        dialog.update_preview()
+        assert "atoms changed" in dialog.preview_text.toPlainText()
+        assert "atoms changed" in dialog.oniom_status.text()
+        # Also in a project opened again, and the undone edit is accepted.
+        again = self.make_dialog(mol=edited.GetMol(), persistent_settings=dict(state))
+        assert "atoms changed" in again.preview_text.toPlainText()
+        dialog.mol = mol
+        dialog.update_preview()
+        assert dialog.generate_input_content() == before
+        assert "atoms changed" not in dialog.oniom_status.text()
+        # A pick on the changed molecule starts from no layers.
+        dialog.mol = edited.GetMol()
+        dialog.oniom_apply_pick(1, "atom", "H")
+        assert dialog.oniom_high == {1}
+        assert not dialog.generate_input_content().startswith("# Error")
+
+    def test_copied_coordinates_of_a_plain_second_job_have_no_layers(self):
+        dialog = self.make_dialog(mol=_make_two_fragments())
+        dialog.oniom_enable.setChecked(True)
+        dialog.oniom_apply_pick(0, "molecule", "H")
+        dialog.link1_enable.setChecked(True)
+        dialog.link1_route_edit.setPlainText("# HF/STO-3G")
+        dialog.link1_geom_src.setCurrentText("Copy coordinates")
+        first, second = dialog.generate_input_content().split("--Link1--")
+        assert " H\n" in first and " L\n" in first
+        rows = [line.split() for line in second.splitlines() if "." in line]
+        atoms = [row for row in rows if row[0] in ("C", "H", "O")]
+        assert len(atoms) == 11 and all(len(row) == 4 for row in atoms)

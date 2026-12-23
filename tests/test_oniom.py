@@ -261,3 +261,27 @@ def test_assign_atoms_to_layer_only_adds_and_moves():
     assert (high, medium) == ({0, 1, 2, 3}, set())
     high, medium = oniom.assign_atoms_to_layer({0, 1}, {2}, {1, 4}, "M")
     assert (high, medium) == ({0}, {1, 2, 4})
+
+
+def test_methods_with_parentheses_become_the_high_layer():
+    for method in ("CCSD(T)/cc-pVTZ", "CASSCF(4,4)/6-31G(d)", "MP2(Full)/6-31G(d)"):
+        assert oniom.build_oniom_route(f"# Opt {method}", "UFF") == (
+            f"# Opt ONIOM({method}:UFF)"
+        )
+    route = "# TDA Integral(UltraFine) NewKeyword B3LYP/6-31G(d)"
+    assert "ONIOM(B3LYP/6-31G(d):UFF)" in oniom.build_oniom_route(route, "UFF")
+
+
+def test_charge_pairs_default_as_gaussian_documents():
+    p = [(0, 1), (1, 2), (2, 1), (3, 2)]
+    expand = oniom.expand_charge_mult_pairs
+    assert expand(p[:1], False) == (p[0], p[0], p[0], True)
+    assert expand(p[:2], False) == (p[0], p[1], p[1], True)
+    assert expand(p[:3], False)[3] is False
+    assert expand(p[:3], True) == (p[0], p[1], p[1], False)
+    assert expand([p[0], p[1], p[1], p[3], p[3], p[3]], True) == (
+        p[0],
+        p[1],
+        p[3],
+        True,
+    )

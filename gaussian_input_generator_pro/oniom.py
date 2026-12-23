@@ -41,9 +41,11 @@ _NON_METHOD_TOKENS = {
     "sp",
     "td",
     "tddft",
+    "tda",
     "irc",
     "scan",
     "polar",
+    "pbc",
     "nmr",
     "stable",
     "guess",
@@ -317,24 +319,31 @@ def _is_method_token(token):
     bare = token.split("=", 1)[0]
     if "=" in token:
         return False
-    lowered = bare.lower()
+    lowered = re.split(r"[(/]", bare, maxsplit=1)[0].lower()
     if lowered in _NON_METHOD_TOKENS:
         return False
     if lowered.startswith(("opt", "freq", "td=", "irc")):
         return False
     # A model chemistry is a method name, optionally with /basis:
-    # letters, digits, hyphens, and parentheses for basis sets.
-    return bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9+._\-]*(/[^ \t]+)?", bare))
+    # letters, digits, hyphens, and options such as CCSD(T) or CASSCF(4,4).
+    return bool(
+        re.fullmatch(r"[A-Za-z][A-Za-z0-9+._\-]*(\([^()/]*\))?(/\S+)?", bare)
+    )
 
 
 def find_method_token(tokens):
-    """Index of the first model-chemistry token in a tokenised route."""
-    for idx, token in enumerate(tokens):
-        if token.startswith("#"):
-            continue
-        if _is_method_token(token):
-            return idx
-    return None
+    """Index of the model-chemistry token in a tokenised route.
+
+    A method/basis token wins over a bare word, which may be a keyword this
+    module does not know.
+    """
+    found = [
+        idx
+        for idx, token in enumerate(tokens)
+        if not token.startswith("#") and _is_method_token(token)
+    ]
+    slashed = [idx for idx in found if "/" in re.sub(r"\([^()]*\)", "", tokens[idx])]
+    return next(iter(slashed or found), None)
 
 
 def build_oniom_route(route, low_spec, medium_spec=None, options=""):
@@ -483,7 +492,7 @@ def format_charge_mult_line_3(real, intermediate, model):
 
 def parse_charge_mult_pairs(line):
     """Parse a charge/multiplicity line into a list of (charge, mult)."""
-    tokens = line.replace(",", " ").split()
+    tokens = re.sub(r"[,/]", " ", line).split()
     if not tokens or len(tokens) % 2:
         return None
     try:
@@ -491,6 +500,25 @@ def parse_charge_mult_pairs(line):
     except ValueError:
         return None
     return [(values[i], values[i + 1]) for i in range(0, len(values), 2)]
+
+
+def expand_charge_mult_pairs(pairs, three_layer):
+    """(real, intermediate, model, exact) from the pairs a file gives.
+
+    Omitted pairs default as Gaussian documents. exact is False when one
+    system has different pairs at different levels, or an S-value job gives
+    more of them: the panel holds one pair per system.
+    """
+    real = pairs[0]
+    first = pairs[1] if len(pairs) > 1 else real
+    third = pairs[2] if len(pairs) > 2 else first
+    if not three_layer:
+        return real, first, first, third == first and len(pairs) <= 3
+    model = pairs[3] if len(pairs) > 3 else first
+    medium = pairs[4] if len(pairs) > 4 else model
+    low = pairs[5] if len(pairs) > 5 else medium
+    exact = third == first and model == medium == low and len(pairs) <= 6
+    return real, first, model, exact
 
 
 _LAYER_TOKEN_RE = re.compile(r"^(H|M|L|High|Medium|Low)$", re.IGNORECASE)

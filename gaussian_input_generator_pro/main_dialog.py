@@ -63,6 +63,9 @@ from .wheel_guard import install_wheel_guard
 # last-resort guard for the other periodic generators.)
 _MAX_PBC_ATOMS = 10_000
 
+# Every copy in a supercell counts, so neither number has a small limit.
+_MAX_CHARGE = 99_999
+
 # Priority order used for auto-suffix detection (first match wins).
 _AUTO_SUFFIX_RULES = [
     ("-ts", lambda kw: "OPT=(TS" in kw or "OPT=TS" in kw),
@@ -109,9 +112,22 @@ def _atom_symbol(atom) -> str:
     ("H:", written by XYZ Editor or NICS Placer's ORCA option); Gaussian
     spells the same ghost "H-Bq".
     """
-    if not atom.HasProp("custom_symbol"):
+    if atom.HasProp("custom_symbol"):
+        symbol = atom.GetProp("custom_symbol").strip()
+    elif atom.GetSymbol() == "*":
+        # The host keeps the label of a ghost or dummy row of an XYZ file here.
+        symbol = (
+            atom.GetProp("xyz_original_symbol").strip()
+            if atom.HasProp("xyz_original_symbol")
+            else "*"
+        )
+        if not (_is_ghost_symbol(symbol) and symbol != ":") and symbol.upper() != "X":
+            raise ValueError(
+                f"Atom {atom.GetIdx() + 1} ({symbol}) is no element. Name it Bq, "
+                "a ghost such as H-Bq, or X."
+            )
+    else:
         return atom.GetSymbol()
-    symbol = atom.GetProp("custom_symbol").strip()
     if symbol.endswith(":") and len(symbol) > 1:
         return symbol[:-1] + "-Bq"
     return symbol
@@ -140,6 +156,75 @@ def _int_set(values):
         if idx >= 0:
             result.add(idx)
     return result
+
+
+# ModRedundant lines the builder has no row for: wildcards, other action codes
+# (add, activate, remove, Hessian element), or no coordinate type.
+_MODRED_OTHER_RE = re.compile(
+    r"^\s*(?:[XBADL]\s+)?(?:\*|\d+)(?:\s+(?:\*|-?\d+)){0,3}(?:\s+[-+]?\d*\.\d*)?"
+    r"\s+(?:[ABFKRD]|H\s+\S+|S\s+\d+\s+\S+)\s*$"
+    r"|^\s*[XBADL](?:\s+(?:\*|\d+)){2,4}\s*$",
+    re.IGNORECASE,
+)
+
+
+def _tail_sections(text):
+    """The tail as [lines, number of blank lines after them] sections."""
+    sections = []
+    for line in text.splitlines():
+        if not line.strip():
+            if sections:
+                sections[-1][1] += 1
+        elif sections and not sections[-1][1]:
+            sections[-1][0].append(line)
+        else:
+            sections.append([[line], 0])
+    return sections
+
+
+def _modredundant_misplaced(text):
+    """True when constraint lines stand inside a basis set or $NBO section."""
+    return any(
+        any(parse_modredundant_line(line) for line in lines)
+        and any(
+            line.strip() == "****" or line.strip().startswith("$") for line in lines
+        )
+        for lines, _blanks in _tail_sections(text)
+    )
+
+
+def _tail_with_modredundant(text, new_lines, connectivity=False):
+    """The tail with *new_lines* as its ModRedundant section.
+
+    Gaussian reads that section after the connectivity and before the basis
+    set and $NBO, each closed by a blank line.
+    """
+    block, rest = [], []
+    for lines, blanks in _tail_sections(text):
+        others = [line for line in lines if not parse_modredundant_line(line)]
+        same_section = [
+            line
+            for line in others
+            if _MODRED_OTHER_RE.match(line) or line.lstrip().startswith("!")
+        ]
+        if len(same_section) == len(others) and (
+            len(others) < len(lines)
+            or any(_MODRED_OTHER_RE.match(line) for line in others)
+        ):
+            block.extend(others)
+        elif others:
+            rest.append((others, blanks))
+    block.extend(new_lines)
+    if all(line.lstrip().startswith("!") for line in block):
+        block = []
+    if block:
+        rest.insert(1 if connectivity and rest else 0, (block, 1))
+    out = []
+    for index, (lines, blanks) in enumerate(rest):
+        out.extend(lines)
+        if index < len(rest) - 1:
+            out.extend([""] * max(1, blanks))
+    return "\n".join(out) + "\n" if out else ""
 
 
 class _CrystalAtom:
@@ -205,6 +290,9 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         self.main_window = parent
         self.oniom_high = set()
         self.oniom_medium = set()
+        # The atoms the layers were assigned on; None until the first use.
+        self._oniom_elements = None
+        self._oniom_shown_stale = False
         self.oniom_layer_dialog = None
         self._layer_colors_on = False
         self._colored_atoms = set()
@@ -399,10 +487,10 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         mol_group = QGroupBox("Molecular Specification")
         mol_layout = QHBoxLayout()
         self.charge_spin = QSpinBox()
-        self.charge_spin.setRange(-10, 10)
+        self.charge_spin.setRange(-_MAX_CHARGE, _MAX_CHARGE)
         self.charge_spin.valueChanged.connect(self.validate_charge_mult)
         self.mult_spin = QSpinBox()
-        self.mult_spin.setRange(1, 10)
+        self.mult_spin.setRange(1, _MAX_CHARGE)
         self.mult_spin.valueChanged.connect(self.validate_charge_mult)
         mol_layout.addWidget(QLabel("Charge:"))
         mol_layout.addWidget(self.charge_spin)
@@ -503,10 +591,10 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         oniom_body_layout.addRow("ONIOM options:", self.oniom_options_edit)
         model_h = QHBoxLayout()
         self.oniom_model_charge_spin = QSpinBox()
-        self.oniom_model_charge_spin.setRange(-10, 10)
+        self.oniom_model_charge_spin.setRange(-_MAX_CHARGE, _MAX_CHARGE)
         self.oniom_model_charge_spin.valueChanged.connect(self.update_preview)
         self.oniom_model_mult_spin = QSpinBox()
-        self.oniom_model_mult_spin.setRange(1, 10)
+        self.oniom_model_mult_spin.setRange(1, _MAX_CHARGE)
         self.oniom_model_mult_spin.valueChanged.connect(self.update_preview)
         model_h.addWidget(QLabel("Charge:"))
         model_h.addWidget(self.oniom_model_charge_spin)
@@ -522,10 +610,10 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         oniom_body_layout.addRow("Model system:", model_widget)
         int_h = QHBoxLayout()
         self.oniom_int_charge_spin = QSpinBox()
-        self.oniom_int_charge_spin.setRange(-10, 10)
+        self.oniom_int_charge_spin.setRange(-_MAX_CHARGE, _MAX_CHARGE)
         self.oniom_int_charge_spin.valueChanged.connect(self.update_preview)
         self.oniom_int_mult_spin = QSpinBox()
-        self.oniom_int_mult_spin.setRange(1, 10)
+        self.oniom_int_mult_spin.setRange(1, _MAX_CHARGE)
         self.oniom_int_mult_spin.valueChanged.connect(self.update_preview)
         int_h.addWidget(QLabel("Charge:"))
         int_h.addWidget(self.oniom_int_charge_spin)
@@ -1151,6 +1239,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             p["oniom_enabled"] = self.oniom_enable.isChecked()
             p["oniom_low"] = self.oniom_low_edit.text()
             p["oniom_high_atoms"] = sorted(self.oniom_high)
+            p["oniom_elements"] = self._oniom_elements
             p["oniom_medium"] = self.oniom_medium_edit.text()
             p["oniom_options"] = self.oniom_options_edit.text()
             p["oniom_medium_atoms"] = sorted(self.oniom_medium)
@@ -1163,6 +1252,10 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
 
         self._current_content = self.generate_input_content()
         self._update_pbc_note()
+        stale = self.oniom_enable.isChecked() and self._oniom_layers_stale()
+        if stale != self._oniom_shown_stale:
+            self._oniom_shown_stale = stale
+            self._refresh_oniom_display()
         self._built_state = self._molecule_state()
         if hasattr(self, "input_settings_widget"):
             self._write_generated_preview(self._current_content)
@@ -1238,6 +1331,8 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                 self.oniom_options_edit.setText(str(p["oniom_options"] or ""))
             if "oniom_high_atoms" in p:
                 self.oniom_high = _int_set(p["oniom_high_atoms"])
+                elements = p.get("oniom_elements")
+                self._oniom_elements = elements if isinstance(elements, list) else None
             if "oniom_medium_atoms" in p:
                 self.oniom_medium = _int_set(p["oniom_medium_atoms"]) - (
                     self.oniom_high
@@ -1296,9 +1391,19 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
     # ------------------------------------------------------------------
 
     def _mem_line(self):
-        return f"%mem={self.mem_spin.value()}{self.mem_unit.currentText()}"
+        unit = self.mem_unit.currentText()
+        # Gaussian's own unit, 8-byte words, is written by leaving it out.
+        return f"%mem={self.mem_spin.value()}{'' if unit == 'words' else unit}"
 
     def _wfn_filename_hint(self):
+        saved = getattr(self, "current_inp_file", None)
+        if saved:
+            return os.path.splitext(os.path.basename(saved))[0]
+        generated = (getattr(self, "persistent_settings", None) or {}).get(
+            "generated_chk"
+        )
+        if isinstance(generated, str) and generated.lower().endswith(".chk"):
+            return generated[:-4]
         base = "job"
         if self.filename:
             raw = self.filename.replace("\\", "/").split("/")[-1]
@@ -1469,6 +1574,9 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         """Color every atom by its layer and keep doing so as picks change."""
         if not self._resolve_live_mol():
             return
+        if self._oniom_layers_stale():
+            self._refresh_oniom_display()
+            return
         n = self.mol.GetNumAtoms()
         colors = {}
         for idx in range(n):
@@ -1497,6 +1605,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             return
         if not self._resolve_live_mol():
             return
+        self._drop_stale_oniom_layers()
         n = self.mol.GetNumAtoms()
         atoms = {i for i in atoms if 0 <= i < n}
         if mode == "molecule":
@@ -1523,6 +1632,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             return
         if target == oniom.LAYER_MEDIUM and not self._oniom_three_layer():
             target = oniom.LAYER_HIGH
+        self._drop_stale_oniom_layers()
         self.oniom_high, self.oniom_medium = oniom.apply_layer_click(
             self.oniom_high,
             self.oniom_medium,
@@ -1543,6 +1653,25 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         self.oniom_medium = set()
         self._refresh_oniom_display()
         self.update_preview()
+
+    def _oniom_layers_stale(self):
+        """True when the atoms are no longer those the layers were assigned on."""
+        if not (self.oniom_high or self.oniom_medium):
+            self._oniom_elements = None
+            return False
+        if not self._resolve_live_mol():
+            return False
+        elements = [atom.GetAtomicNum() for atom in self.mol.GetAtoms()]
+        if self._oniom_elements is None:
+            self._oniom_elements = elements
+        return self._oniom_elements != elements
+
+    def _drop_stale_oniom_layers(self):
+        """Start again before a pick: the old numbers mean other atoms now."""
+        if self._oniom_layers_stale():
+            self.oniom_high = set()
+            self.oniom_medium = set()
+        self._oniom_elements = None
 
     def _oniom_valid_high(self):
         """High-layer atoms that exist in the current molecule."""
@@ -1565,7 +1694,13 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         if three or medium:
             text += f", Medium layer: {len(medium)} atoms"
         text += "; all other atoms are Low"
-        if (high or medium) and self._resolve_live_mol():
+        stale = self._oniom_layers_stale()
+        if stale:
+            text += (
+                ". The atoms changed since the layers were assigned: Clear "
+                "and assign them again"
+            )
+        elif (high or medium) and self._resolve_live_mol():
             n = self.mol.GetNumAtoms()
             valid_h = {i for i in high if 0 <= i < n}
             valid_m = {i for i in medium if 0 <= i < n} - valid_h
@@ -1600,7 +1735,10 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             )
         self.oniom_status.setText(text)
         if getattr(self, "_layer_colors_on", False):
-            self.oniom_color_layers()
+            if stale:
+                self.oniom_reset_colors()
+            else:
+                self.oniom_color_layers()
         dialog = getattr(self, "oniom_layer_dialog", None)
         if dialog is not None:
             dialog.refresh()
@@ -1624,12 +1762,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                 "generated_chk"
             )
             if not isinstance(chk, str) or not chk:
-                base = (
-                    os.path.splitext(os.path.basename(self.current_inp_file))[0]
-                    if getattr(self, "current_inp_file", None)
-                    else self._wfn_filename_hint()
-                )
-                chk = f"{base}.chk"
+                chk = f"{self._wfn_filename_hint()}.chk"
         if not chk.lower().endswith(".chk"):
             chk += ".chk"
         lines.append(f"%chk={chk}")
@@ -1662,6 +1795,13 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                 return (
                     "# Error generating coordinates: ONIOM needs "
                     "explicit coordinates, not a checkpoint geometry."
+                )
+            if self._oniom_layers_stale():
+                return (
+                    "# Error generating coordinates: the atoms changed since "
+                    "the ONIOM layers were assigned, so the layers may now "
+                    "hold other atoms. Undo the change, or Clear the layers "
+                    "and assign them again."
                 )
             if not self._oniom_valid_high():
                 return (
@@ -1812,12 +1952,14 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                     "suffixes need Cartesian coordinates; switch the "
                     "Coordinate Format to Cartesian (XYZ)."
                 )
-            coord_lines = oniom.decorate_coord_lines(
+            written_lines = oniom.decorate_coord_lines(
                 coord_lines, oniom_layers, oniom_links
             )
+        else:
+            written_lines = coord_lines
         if not geometry_source:
             lines.extend(
-                coordinates_for_route(coord_lines, "gaussian", route_line, style)
+                coordinates_for_route(written_lines, "gaussian", route_line, style)
             )
             if cell is not None:
                 lines.extend(self._tv_lines(cell, route_line))
@@ -1831,7 +1973,8 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         output = re.search(
             r"\boutput\s*=\s*\(?\s*(wfn|wfx)\b", route_line, re.IGNORECASE
         )
-        if output:
+        named = re.search(r"(?m)^\s*\S+\.wf[nx]\s*\Z", tail, re.IGNORECASE)
+        if output and not named:
             ext = output[1].lower()
             if tail:
                 lines.append("")  # its own section, as in the Link1 step
@@ -1883,7 +2026,13 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                         coord_lines = self._get_active_coord_lines()
                     link1_lines.extend(
                         coordinates_for_route(
-                            coord_lines, "gaussian", link1_route, style
+                            # Layers belong to an ONIOM step only.
+                            written_lines
+                            if "oniom(" in link1_route.lower()
+                            else coord_lines,
+                            "gaussian",
+                            link1_route,
+                            style,
                         )
                     )
 
@@ -1922,6 +2071,8 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             getattr(self, "builder_dialog", None) is not None
             and self.builder_dialog is not None
         ):
+            # The last job's scan rows would turn this route into a scan.
+            self.builder_dialog.load_modredundant_lines([])
             self.builder_dialog.parse_route(self.keywords_edit.toPlainText())
             self.builder_dialog.mol = self.mol
             self._load_builder_constraints()
@@ -1978,7 +2129,8 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
 
         if not additions:
             return
-        text = current.rstrip() + "\n" if current.strip() else ""
+        # A section of its own, after what is there.
+        text = current.rstrip() + "\n\n" if current.strip() else ""
         self.tail_edit.setPlainText(text + "\n".join(additions) + "\n")
 
     @staticmethod
@@ -2009,16 +2161,19 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             logging.warning("_sync_modredundant_lines: %s", _e)
             return
         current = self.tail_edit.toPlainText()
-        others, old_lines = self._split_tail_modredundant(current)
-        if old_lines == new_lines:
+        old_lines = self._split_tail_modredundant(current)[1]
+        if old_lines == new_lines and not _modredundant_misplaced(current):
             return
-        parts = []
-        other_text = "\n".join(others).rstrip()
-        if other_text.strip():
-            parts.append(other_text)
-        if new_lines:
-            parts.append("\n".join(new_lines))
-        self.tail_edit.setPlainText("\n".join(parts) + "\n" if parts else "")
+        keywords = getattr(self, "keywords_edit", None)
+        route = keywords.toPlainText() if keywords is not None else ""
+        self.tail_edit.setPlainText(
+            _tail_with_modredundant(
+                current,
+                new_lines,
+                connectivity=re.search(r"\bgeom\b[^/]*connect", route, re.IGNORECASE)
+                is not None,
+            )
+        )
 
     # ------------------------------------------------------------------
     # Save
@@ -2097,6 +2252,10 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                     and not self.chk_edit.text().strip()
                 ):
                     content = self._rewrite_chk(content, saved_base)
+                if not getattr(self, "_text_override", False):
+                    content = self._rewrite_wavefunction_name(
+                        content, self._wfn_filename_hint(), saved_base
+                    )
 
                 write_input(file_path, content)
                 if (
@@ -2123,6 +2282,16 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             if matcher(kw):
                 return suffix
         return ""
+
+    @staticmethod
+    def _rewrite_wavefunction_name(content, old_base, new_base):
+        """Name the WFN/WFX files after the saved input, as the checkpoint is."""
+        return re.sub(
+            rf"^{re.escape(old_base)}((?:-link1)?\.wf[nx])$",
+            lambda match: new_base + match[1],
+            content,
+            flags=re.MULTILINE,
+        )
 
     @staticmethod
     def _rewrite_chk(content, base_name):

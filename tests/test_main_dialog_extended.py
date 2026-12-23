@@ -996,6 +996,250 @@ class TestKeywordBuilderIntegration(_RealDialogTestCase):
         self.assertEqual(dlg.tail_edit.toPlainText(), "")
 
 
+class TestBuilderChangesOnlyWhatIsChosen(_RealDialogTestCase):
+    """The real builder on routes and tails a user already has."""
+
+    def open_builder(self, route, tail="", dlg=None):
+        dlg = dlg or self._make_dialog(mol=_make_water())
+        self.addCleanup(dlg.deleteLater)
+        dlg.keywords_edit.setPlainText(route)
+        dlg.tail_edit.setPlainText(tail)
+        dlg.open_keyword_builder()
+        return dlg, dlg.builder_dialog
+
+    def test_constraints_come_before_basis_set_and_nbo(self):
+        dlg, builder = self.open_builder(
+            "# B3LYP/Gen Opt Pop=NBORead", "H O 0\n6-31G(d)\n****\n"
+        )
+        builder._insert_constraint_row([1, 2])
+        builder.accept()
+        self.assertEqual(
+            dlg.tail_edit.toPlainText().split("! Requires")[0],
+            "B 1 2 F\n\nH O 0\n6-31G(d)\n****\n\n",
+        )
+
+    def test_constraints_follow_the_connectivity(self):
+        dlg, builder = self.open_builder(
+            "# HF/STO-3G Opt Geom=Connectivity", "1 2 1.0 3 1.0\n2\n3\n"
+        )
+        builder._insert_constraint_row([1, 2])
+        builder.accept()
+        self.assertEqual(
+            dlg.tail_edit.toPlainText(), "1 2 1.0 3 1.0\n2\n3\n\nB 1 2 F\n"
+        )
+
+    def test_a_tail_with_the_constraint_inside_the_basis_is_repaired(self):
+        dlg, builder = self.open_builder(
+            "# HF/Gen Opt=ModRedundant", "H O 0\nSTO-3G\n****\nB 1 2 F\n"
+        )
+        builder.accept()
+        self.assertEqual(
+            dlg.tail_edit.toPlainText(), "B 1 2 F\n\nH O 0\nSTO-3G\n****\n"
+        )
+
+    def test_other_modredundant_codes_stay_in_the_section(self):
+        dlg, builder = self.open_builder(
+            "# HF/STO-3G Opt=ModRedundant", "* 2 * R\nB 1 2 F\n\nextra 1 2\n"
+        )
+        builder._insert_constraint_row([1, 3])
+        builder.accept()
+        self.assertEqual(
+            dlg.tail_edit.toPlainText(),
+            "* 2 * R\nB 1 2 F\nB 1 3 F\n\nextra 1 2\n",
+        )
+
+    def test_geometry_level_of_a_compound_route_is_kept(self):
+        for route in (
+            "# M062X/def2TZVP//B3LYP/6-31G(d)",
+            "# CCSD(T)/cc-pVTZ//AM1",
+            "# PM6//HF/3-21G",
+        ):
+            _dlg, builder = self.open_builder(route)
+            self.assertEqual(builder.get_route(), route)
+        builder.parse_route("# M062X/def2TZVP//B3LYP/6-31G(d)")
+        builder.method_name.setCurrentText("wB97XD")
+        self.assertEqual(builder.get_route(), "# wB97XD/def2TZVP//B3LYP/6-31G(d)")
+
+    def test_a_single_point_after_a_scan_stays_a_single_point(self):
+        dlg, builder = self.open_builder("# HF/STO-3G Opt=ModRedundant")
+        builder._insert_constraint_row([1, 2], is_scan=True)
+        builder.accept()
+        self.assertIn("B 1 2 S", dlg.tail_edit.toPlainText())
+        _dlg, builder = self.open_builder("# HF/STO-3G", dlg=dlg)
+        self.assertEqual(builder.get_route(), "# HF/STO-3G")
+
+    def test_solvent_with_a_comma_can_be_changed(self):
+        for name in ("N,N-DiMethylFormamide", "1,4-Dioxane", "1,1,1-TriChloroEthane"):
+            _dlg, builder = self.open_builder(f"# HF/STO-3G SCRF=(SMD,Solvent={name})")
+            self.assertEqual(builder.solvent.currentText(), name)
+            self.assertIn(f"SCRF=(SMD, Solvent={name})", builder.get_route())
+            builder.solvent.setCurrentText("Toluene")
+            self.assertEqual(
+                builder.get_route(), "# HF/STO-3G SCRF=(SMD, Solvent=Toluene)"
+            )
+
+    def test_unreadable_scan_entries_stop_apply(self):
+        dlg, builder = self.open_builder("# HF/STO-3G Opt=ModRedundant")
+        builder._insert_constraint_row([1, 2], is_scan=True, steps=36, step_size=0.05)
+        table = builder.constraint_table
+        for column, text in (
+            (4, "36.0"),
+            (4, "0"),
+            (5, "0,05"),
+            (5, "5 deg"),
+            (5, "0"),
+            (1, "1 1"),
+        ):
+            good = table.item(0, column).text()
+            table.item(0, column).setText(text)
+            with patch.object(QMessageBox, "warning") as warning:
+                builder.accept()
+            warning.assert_called_once()
+            self.assertIn(text, warning.call_args.args[2])
+            self.assertEqual(table.item(0, column).background().color().name(), "#ffdddd")
+            self.assertEqual(dlg.tail_edit.toPlainText(), "")
+            table.item(0, column).setText(good)
+        builder.accept()
+        self.assertEqual(dlg.tail_edit.toPlainText(), "B 1 2 S 36 0.05\n")
+
+    def test_irc_gets_force_constants_unless_the_route_names_them(self):
+        _dlg, builder = self.open_builder("# HF/STO-3G")
+        builder.job_type.setCurrentText("IRC")
+        self.assertIn("IRC=(CalcFC)", builder.get_route())
+        for options in ("RCFC", "CalcAll", "RCFC,Forward"):
+            builder.parse_route(f"# HF/STO-3G IRC=({options})")
+            self.assertNotIn("CalcFC", builder.get_route())
+
+    def test_other_spellings_show_in_the_controls_and_are_replaced(self):
+        _dlg, builder = self.open_builder("# HF/STO-3G scrf=(solvent=water)")
+        builder.solv_model.setCurrentText("SMD")
+        builder.solvent.setCurrentText("Toluene")
+        self.assertEqual(
+            builder.get_route(), "# HF/STO-3G SCRF=(SMD, Solvent=Toluene)"
+        )
+        builder.parse_route("# HF/STO-3G SCRF=SMD")
+        self.assertEqual(builder.solv_model.currentText(), "SMD")
+        builder.parse_route("# HF/STO-3G td(nstates=10)")
+        self.assertEqual(builder.td_nstates.value(), 10)
+        builder.td_method.setCurrentText("TDA")
+        self.assertEqual(builder.get_route(), "# HF/STO-3G TDA=(NStates=10)")
+        builder.parse_route("# HF/STO-3G SCF=QC")
+        builder.scf_xqc.setChecked(True)
+        self.assertEqual(builder.get_route(), "# HF/STO-3G SCF=(XQC)")
+        builder.parse_route("# HF/STO-3G Pop=(NBO,SaveNBOs)")
+        self.assertEqual(builder.pop_combo.currentText(), "NBO")
+        builder.pop_combo.setCurrentText("Hirshfeld")
+        self.assertEqual(builder.get_route().count("Pop="), 1)
+        builder.parse_route("# HF/STO-3G Integral(Grid=UltraFine)")
+        builder.grid_combo.setCurrentText("SuperFine")
+        self.assertEqual(builder.get_route(), "# HF/STO-3G Integral(SuperFine)")
+
+    def test_td_without_a_number_keeps_the_three_states_of_gaussian(self):
+        _dlg, builder = self.open_builder("# HF/STO-3G TD=(Triplets)")
+        self.assertEqual(builder.get_route(), "# HF/STO-3G TD=(NStates=3, Triplets)")
+
+    def test_an_untouched_route_keeps_every_option(self):
+        for options in (
+            "SCF=(MaxCycle=200)",
+            "SCF=(QC, Tight)",
+            "SCRF=(SCIPCM)",
+            "Pop=(MK, CHelpG)",
+            "Opt=(TS, NoEigenTest) Freq",
+            "NMR=CSGT",
+        ):
+            with self.subTest(options):
+                _dlg, builder = self.open_builder(f"# HF/STO-3G {options}")
+                route = builder.get_route()
+                for word in options.replace("=(", " ").replace(")", "").split():
+                    self.assertIn(word.strip(","), route)
+
+    def test_an_option_without_a_control_survives_switching_the_control_off(self):
+        _dlg, builder = self.open_builder("# HF/STO-3G SCF=(XQC, MaxCycle=200)")
+        builder.scf_xqc.setChecked(False)
+        self.assertEqual(builder.get_route(), "# HF/STO-3G SCF=(MaxCycle=200)")
+
+    def test_a_job_from_the_search_replaces_the_present_job(self):
+        _dlg, builder = self.open_builder("# HF/STO-3G Opt Freq")
+        builder._apply_search_item("IRC=(CalcFC,MaxPoints=50)", "Job Types")
+        self.assertEqual(
+            builder.get_route(), "# HF/STO-3G IRC=(CalcFC, MaxPoints=50)"
+        )
+        builder.parse_route("# HF/STO-3G Opt=(Tight) Freq")
+        builder._apply_search_item("Opt=(TS,CalcFC)", "Job Types")
+        self.assertEqual(
+            builder.get_route(), "# HF/STO-3G Opt=(TS, Tight, CalcFC) Freq"
+        )
+        builder.job_type.setCurrentText("Single Point Energy (SP)")
+        self.assertEqual(builder.get_route(), "# HF/STO-3G")
+
+    def test_a_solvent_from_the_search_replaces_the_present_one(self):
+        _dlg, builder = self.open_builder("# HF/STO-3G SCRF=(PCM, Solvent=Water)")
+        builder._apply_search_item(
+            "SCRF=(SMD,Solvent=N,N-Dimethylformamide)", "Solvation (SCRF)"
+        )
+        self.assertEqual(
+            builder.get_route(),
+            "# HF/STO-3G SCRF=(SMD, Solvent=N,N-DiMethylFormamide)",
+        )
+
+    def test_dipole_model_asks_for_the_radius(self):
+        _dlg, builder = self.open_builder("# HF/STO-3G")
+        builder.solv_model.setCurrentText("Dipole")
+        self.assertFalse(builder.dipole_note.isHidden())
+        builder.dipole_radius.setText("3.65")
+        self.assertTrue(builder.dipole_note.isHidden())
+        route = "# HF/STO-3G SCRF=(Dipole, A0=3.65, Solvent=Water)"
+        self.assertEqual(builder.get_route(), route)
+        builder.parse_route(route)
+        self.assertEqual(builder.get_route(), route)
+
+
+class TestAtomLabels(_RealDialogTestCase):
+    def dummy(self, label=None):
+        mol = Chem.RWMol(_make_water())
+        atom = Chem.Atom(0)
+        if label:
+            atom.SetProp("xyz_original_symbol", label)
+        index = mol.AddAtom(atom)
+        mol.GetConformer().SetAtomPosition(index, (0, 0, 3))
+        return mol.GetMol()
+
+    def test_ghosts_from_an_xyz_file_keep_their_label(self):
+        for label, written in (("Bq", "Bq"), ("H:", "H-Bq"), ("X", "X")):
+            dlg = self._make_dialog(mol=self.dummy(label))
+            self.addCleanup(dlg.deleteLater)
+            self.assertEqual(dlg.get_coords_lines()[-1].split()[0], written)
+
+    def test_an_unnamed_dummy_is_refused(self):
+        for label in (None, "*", "LP"):
+            dlg = self._make_dialog(mol=self.dummy(label))
+            self.addCleanup(dlg.deleteLater)
+            text = dlg.generate_input_content()
+            self.assertTrue(text.startswith("# Error generating coordinates"), text)
+            self.assertIn("Atom 4", text)
+
+
+class TestWavefunctionFileName(_RealDialogTestCase):
+    def test_wfn_is_named_after_the_saved_input(self):
+        dlg = self._make_dialog(mol=_make_water(), filename="project.pmeprj")
+        self.addCleanup(dlg.deleteLater)
+        dlg.keywords_edit.setPlainText("# HF/STO-3G Output=WFN")
+        dlg.link1_enable.setChecked(True)
+        dlg.link1_route_edit.setPlainText("# HF/STO-3G Geom=Check Output=WFX")
+        for name in ("first", "second"):
+            path = os.path.join(self._tmpdir, name + ".gjf")
+            with patch.object(
+                main_dialog_mod.QFileDialog, "getSaveFileName", return_value=(path, "")
+            ):
+                dlg.save_file()
+            with open(path, encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertIn(f"\n{name}.wfn\n", text)
+            self.assertIn(f"\n{name}-link1.wfx\n", text)
+            dlg.update_preview()
+            self.assertFalse(dlg._is_modified())
+
+
 # ---------------------------------------------------------------------------
 # Submit to Cluster (optional Job Manager handoff)
 # ---------------------------------------------------------------------------

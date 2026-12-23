@@ -371,6 +371,8 @@ TAIL_TEMPLATES = {
         "! [Atoms] 0\n"
         "! [Basis Set Name]\n"
         "! ****\n"
+        "! LanL2DZ needs its core potential as well: use GenECP in the route\n"
+        "! (or Gen Pseudo=Read) and add the core potential template below\n"
         "C H O 0\n"
         "6-31G(d)\n"
         "****\n"
@@ -469,7 +471,12 @@ GAUSSIAN_SEARCH_CATALOG = [
         "IRC path integration with 50 points and initial Hessian",
     ),
     ("Job Types", "SP", "Single-point energy evaluation"),
-    ("Job Types", "Scan", "Rigid Potential Energy Surface Scan"),
+    (
+        "Job Types",
+        "Scan",
+        "Relaxed Potential Energy Surface Scan (Opt=ModRedundant; set the steps "
+        "in Constraints/Scan)",
+    ),
     (
         "Job Types",
         "Polar",

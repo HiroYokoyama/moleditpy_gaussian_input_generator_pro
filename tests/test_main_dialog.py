@@ -259,6 +259,7 @@ def _make_dialog(
     dlg.oniom_int_mult_spin = _Spin(oniom_int[1])
     dlg._oniom_valid_medium = lambda: GaussianSetupDialogPro._oniom_valid_medium(dlg)
     dlg.mol = mol
+    dlg._oniom_layers_stale = lambda: False
     dlg._resolve_live_mol = lambda: dlg.mol is not None
     dlg._oniom_valid_high = lambda: GaussianSetupDialogPro._oniom_valid_high(dlg)
 

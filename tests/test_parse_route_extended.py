@@ -291,7 +291,7 @@ class TestParseRouteMethodBasis(unittest.TestCase):
     def test_compound_model_chemistry_second_basis(self):
         dlg = _make_dialog()
         dlg.parse_route("#P CCSD(T)/cc-pVTZ//B3LYP/6-31G(d) SP")
-        self.assertEqual(dlg.second_basis.text(), "6-31G(d)")
+        self.assertEqual(dlg.second_basis.text(), "B3LYP/6-31G(d)")
 
 
 class TestParseRouteJobType(unittest.TestCase):

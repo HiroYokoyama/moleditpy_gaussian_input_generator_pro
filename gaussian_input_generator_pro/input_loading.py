@@ -1,5 +1,6 @@
 """Conservative input recovery; the complete source remains authoritative."""
 
+import json
 import logging
 import math
 import os
@@ -172,8 +173,8 @@ def cartesian_rows(lines, gaussian=False):
         if len(parts) > 1 and parts[1] == ":":
             symbol += ":"
             parts.pop(1)
-        if gaussian and len(parts) == 5 and parts[1] in ("0", "-1"):
-            parts.pop(1)
+        if gaussian:
+            symbol = re.sub(r"(?<=[A-Za-z])\d+(?=$|-Bq$)", "", symbol)
         if len(parts) < 4 or not re.fullmatch(
             r"(?:[A-Za-z]{1,3}|\d+)(?::|-Bq)?", symbol
         ):
@@ -182,11 +183,249 @@ def cartesian_rows(lines, gaussian=False):
     return rows
 
 
+_VARIABLE_LINE = re.compile(r"\s*([A-Za-z]\w*)\s*(?:=|\s)\s*([-+\d.eEdD]+)\s*")
+
+
+def plain_atom_line(line, lost):
+    """A Gaussian atom line without the fields the generator cannot write.
+
+    What is left out is named in *lost*, once.
+    """
+
+    def drop(what):
+        if what not in lost:
+            lost.append(what)
+
+    line = line.split("!", 1)[0]
+    properties = re.match(r"(\s*[^\s(,]+)\([^)]*\)", line)
+    if properties:
+        drop("atom properties in parentheses (isotope, fragment, ...)")
+        line = properties[1] + " " + line[properties.end() :]
+    parts = line.replace(",", " ").split()
+    if not parts:
+        return ""
+    typed = re.fullmatch(r"([A-Za-z]{1,3}\d*|\d+)-(.+)", parts[0])
+    if typed and typed[2].casefold() != "bq":
+        drop("molecular mechanics atom types and charges")
+        parts[0] = typed[1]
+    if len(parts) >= 5 and re.fullmatch(r"0|-\d+", parts[1]):
+        try:
+            [_number(value) for value in parts[2:5]]
+        except ValueError:
+            pass  # the integer is a coordinate, not a freeze code
+        else:
+            if parts.pop(1) != "0":
+                drop("freeze codes (every atom would be optimized)")
+    return " ".join(parts)
+
+
+def _split_variables(lines, lost):
+    """Atom lines, and the text of an inline Variables:/Constants: part."""
+    header = re.compile(r"\s*(variables|constants)\s*:?\s*", re.IGNORECASE)
+    for index, line in enumerate(lines):
+        if header.fullmatch(line):
+            break
+    else:
+        return lines, ""
+    values = []
+    for line in lines[index:]:
+        found = header.fullmatch(line)
+        if found is None:
+            values.append(line)
+        elif found[1].casefold() == "constants":
+            lost.append("Z-matrix constants (they would become variables)")
+    return lines[:index], "\n".join(values)
+
+
+def _take_variable_sections(tail, atom_lines, lost):
+    """Split a tail into the Z-matrix's own variable sections and the rest."""
+    names = set()
+    for line in atom_lines:
+        for token in line.split()[2:7:2]:
+            token = token.lstrip("+-").casefold()
+            if re.fullmatch(r"[a-z]\w*", token):
+                names.add(token)
+    taken = []
+    while names and tail and len(taken) < 2:
+        section, _, rest = re.sub(r"\n[ \t]*\n", "\n\n", tail).partition("\n\n")
+        lines, inline = _split_variables(section.splitlines(), [])
+        found = [
+            _VARIABLE_LINE.fullmatch(line) for line in [*lines, *inline.splitlines()]
+        ]
+        if not all(m and m[1].casefold() in names for m in found):
+            break
+        taken.append("\n".join(m[0] for m in found))
+        tail = rest.strip("\n")
+    if len(taken) > 1:
+        lost.append("Z-matrix constants (they would become variables)")
+    return "\n".join(taken), tail
+
+
+def _translation_vectors(lines):
+    """Atom lines, and the rows of the TV lines among them."""
+    atoms, vectors = [], []
+    for line in lines:
+        parts = line.replace(",", " ").split()
+        if parts and parts[0].casefold() == "tv":
+            values = [_number(value) for value in parts[1:]]
+            if len(values) < 3:
+                raise ValueError("Incomplete translation vector.")
+            vectors.append(values[1:4] if len(values) > 3 else values[:3])
+        else:
+            atoms.append(line)
+    return atoms, vectors
+
+
+def _cpu_count(value):
+    """The number of processors in a %cpu list such as 0,2,4-7."""
+    count = 0
+    for item in value.split(","):
+        match = re.fullmatch(r"\s*(\d+)(?:-(\d+)(?:/(\d+))?)?\s*", item)
+        if match is None:
+            return 0
+        last = int(match[2] or match[1])
+        count += len(range(int(match[1]), last + 1, int(match[3] or 1) or 1))
+    return count
+
+
+def _read_link0(text, settings, lost):
+    """Recover the % lines; name the ones the generator does not write."""
+    cpu = ""
+    for key, value in re.findall(
+        r"(?im)^[ \t]*%([a-z0-9]+)[ \t]*=?[ \t]*([^\n]*)", text
+    ):
+        key, value = key.lower(), value.strip()
+        if key in ("chk", "oldchk"):
+            settings[key] = value
+            continue
+        if key in ("nproc", "nprocshared") and value.isdecimal():
+            settings["nproc"] = int(value)
+            continue
+        if key == "cpu" and _cpu_count(value):
+            cpu = value
+            lost.append("the processor numbers of %cpu (only their count is kept)")
+            continue
+        if key == "mem":
+            match = re.fullmatch(
+                r"(\d+)\s*(KB|MB|GB|TB|KW|MW|GW|TW)?", value, re.IGNORECASE
+            )
+            if match:
+                # Without a unit Gaussian counts 8-byte words.
+                amount, unit = int(match[1]), (match[2] or "").upper() or "words"
+                if unit == "words" and amount >= 2**31:
+                    amount, unit = amount * 8 // 2**20, "MB"
+                settings.update(mem_val=amount, mem_unit=unit)
+                continue
+        lost.append(f"%{key}")
+    if cpu:
+        settings["nproc"] = _cpu_count(cpu)
+
+
+def _read_oniom(settings, specs, pairs, lines, lost):
+    """Recover the ONIOM panel's settings; return the undecorated atom lines."""
+    oniom_mod = _oniom_module()
+    real, intermediate, model, exact = oniom_mod.expand_charge_mult_pairs(
+        pairs, bool(specs[1])
+    )
+    if not exact:
+        lost.append("the separate charges of one layer system at different levels")
+    settings.update(charge=real[0], mult=real[1])
+    settings["oniom_enabled"] = True
+    settings["oniom_low"] = specs[2]
+    settings["oniom_medium"] = specs[1] or ""
+    # Undo the ONIOM(...) keyword: the panel rebuilds it from the High-layer
+    # method/basis left in the route.
+    plain, options = oniom_mod.split_oniom_route(settings["route"])
+    settings["route"] = plain
+    settings["oniom_options"] = options
+    if specs[1]:
+        settings["oniom_int_charge"], settings["oniom_int_mult"] = intermediate
+    settings["oniom_model_charge"], settings["oniom_model_mult"] = model
+    high_atoms, medium_atoms, cleaned = [], [], []
+    for index, line in enumerate(line for line in lines if line.strip()):
+        base, layer, link = oniom_mod.parse_coord_suffix(line)
+        cleaned.append(base)
+        if layer in (None, "H"):  # Gaussian's own default layer is High
+            high_atoms.append(index)
+        elif layer == "M":
+            medium_atoms.append(index)
+        if link and link[0].upper() != "H":
+            what = "link atoms other than H, and their atom types"
+            if what not in lost:
+                lost.append(what)
+        if link and len(line.split()) > len(base.split()) + 3:
+            what = "link atom scale factors"
+            if what not in lost:
+                lost.append(what)
+    settings["oniom_high_atoms"] = high_atoms
+    settings["oniom_medium_atoms"] = medium_atoms
+    settings["oniom_elements"] = None  # the atoms of this file
+    return cleaned
+
+
+def _read_molecule(settings, lines, lost, notes):
+    """Rows of a Gaussian molecule specification; [] when it cannot be read."""
+    oniom_mod = _oniom_module()
+    pairs = oniom_mod.parse_charge_mult_pairs(lines[0].split("!", 1)[0])
+    if not pairs:
+        notes.append(
+            "Molecular specification was retained as text; no structure was displayed."
+        )
+        return []
+    atom_lines, variables = _split_variables(lines[1:], lost)
+    atom_lines = [plain_atom_line(line, lost) for line in atom_lines]
+    atom_lines, vectors = _translation_vectors(atom_lines)
+    specs = oniom_mod.parse_oniom_route(settings["route"])
+    if specs:
+        atom_lines = _read_oniom(settings, specs, pairs, atom_lines, lost)
+        notes.append("ONIOM layers were recovered into the ONIOM panel.")
+    else:
+        settings.update(charge=pairs[0][0], mult=pairs[0][1])
+        if len(pairs) > 1:
+            lost.append("the charges and multiplicities of the fragments")
+    if len(vectors) == 3:
+        length, _angle = coordinate_units(settings["route"], "gaussian")
+        settings["pbc_enabled"] = True
+        settings["translation_vectors"] = [
+            [value * length for value in vector] for vector in vectors
+        ]
+    elif vectors:
+        lost.append("translation vectors (only a cell with three can be written)")
+    try:
+        return cartesian_rows(atom_lines, gaussian=True)
+    except ValueError:
+        pass  # not Cartesian: read it as a Z-matrix below
+    own, rest = _take_variable_sections(settings["tail"], atom_lines, lost)
+    rows = internal_rows(
+        atom_lines,
+        variables + "\n" + own,
+        angle_factor=coordinate_units(settings["route"], "gaussian")[1],
+    )
+    settings["tail"] = rest
+    settings["coord_format"] = (
+        "Z-Matrix (variables)" if variables or own else "Z-Matrix"
+    )
+    return rows
+
+
+def _drop_own_wavefunction_name(settings, source_path):
+    """Leave out the WFN/WFX name that is the file's own: it is written again."""
+    output = re.search(
+        r"\boutput\s*=\s*\(?\s*(wfn|wfx)\b", settings["route"], re.IGNORECASE
+    )
+    if output is None or not source_path:
+        return
+    own = os.path.splitext(os.path.basename(source_path))[0] + "." + output[1]
+    head, _, last = settings["tail"].rpartition("\n")
+    if last.strip().casefold() == own.casefold():
+        settings["tail"] = head.strip()
+
+
 def internal_rows(lines, variables="", orca_internal=False, angle_factor=1.0):
     """Display ordinary Z-matrices without evaluating input as Python code."""
     values = {}
     for line in variables.splitlines():
-        match = re.fullmatch(r"\s*([A-Za-z]\w*)\s*(?:=|\s)\s*([-+\d.eEdD]+)\s*", line)
+        match = _VARIABLE_LINE.fullmatch(line)
         if match:
             values[match[1].lower()] = _number(match[2])
 
@@ -381,91 +620,19 @@ def parse_input(text, kind, source_path=""):
             sections = sections[:1]
         if len(sections) > 1:
             settings["comment"] = " ".join(sections[1].splitlines())
-        for key, value in re.findall(
-            r"(?im)^\s*%([a-z0-9]+)\s*=\s*([^\n]+)", first[: route.start()]
-        ):
-            key, value = key.lower(), value.strip()
-            if key in ("chk", "oldchk"):
-                settings[key] = value
-            elif key in ("nproc", "nprocshared") and value.isdecimal():
-                settings["nproc"] = int(value)
-            elif key == "mem":
-                match = re.fullmatch(
-                    r"(\d+)\s*(KB|MB|GB|TB|KW|MW|GW)?", value, re.IGNORECASE
-                )
-                if match:
-                    settings.update(
-                        mem_val=int(match[1]), mem_unit=(match[2] or "MW").upper()
-                    )
-        if len(sections) > 2:
-            geometry_lines = sections[2].splitlines()
-            charge = re.fullmatch(r"\s*(-?\d+)\s+(\d+)\s*", geometry_lines[0])
-            coord_source_lines = geometry_lines[1:]
-            if charge is None and geometry_lines:
-                oniom_mod = _oniom_module()
-                pairs = oniom_mod.parse_charge_mult_pairs(geometry_lines[0])
-                specs = oniom_mod.parse_oniom_route(settings["route"])
-                if pairs and len(pairs) > 1 and specs:
-                    charge = True
-                    settings.update(charge=pairs[0][0], mult=pairs[0][1])
-                    settings["oniom_enabled"] = True
-                    settings["oniom_low"] = specs[2]
-                    settings["oniom_medium"] = specs[1] or ""
-                    # Undo the ONIOM(...) keyword: the panel rebuilds it
-                    # from the High-layer method/basis left in the route.
-                    plain, options = oniom_mod.split_oniom_route(settings["route"])
-                    settings["route"] = plain
-                    settings["oniom_options"] = options
-                    if specs[1] and len(pairs) >= 4:
-                        # real-low, int-medium, int-low, model-high, ...
-                        settings["oniom_int_charge"] = pairs[1][0]
-                        settings["oniom_int_mult"] = pairs[1][1]
-                        model = pairs[3]
-                    elif specs[1]:
-                        settings["oniom_int_charge"] = pairs[1][0]
-                        settings["oniom_int_mult"] = pairs[1][1]
-                        model = pairs[-1]
-                    else:
-                        model = pairs[1]
-                    settings["oniom_model_charge"] = model[0]
-                    settings["oniom_model_mult"] = model[1]
-                    high_atoms = []
-                    medium_atoms = []
-                    cleaned = []
-                    for atom_idx, geo_line in enumerate(geometry_lines[1:]):
-                        base, layer, _link = oniom_mod.parse_coord_suffix(geo_line)
-                        cleaned.append(base)
-                        if layer == "H":
-                            high_atoms.append(atom_idx)
-                        elif layer == "M":
-                            medium_atoms.append(atom_idx)
-                    settings["oniom_high_atoms"] = high_atoms
-                    settings["oniom_medium_atoms"] = medium_atoms
-                    coord_source_lines = cleaned
-                    notes.append("ONIOM layers were recovered into the ONIOM panel.")
-            if charge:
-                if not isinstance(charge, bool):
-                    settings.update(charge=int(charge[1]), mult=int(charge[2]))
-                try:
-                    rows = cartesian_rows(coord_source_lines, gaussian=True)
-                except ValueError:
-                    try:
-                        rows = internal_rows(
-                            geometry_lines[1:],
-                            sections[3] if len(sections) > 3 else "",
-                            angle_factor=coordinate_units(settings["route"], kind)[1],
-                        )
-                        settings["coord_format"] = (
-                            "Z-Matrix (variables)" if len(sections) > 3 else "Z-Matrix"
-                        )
-                    except ValueError as exc:
-                        notes.append(f"Internal geometry was retained as text: {exc}")
-            else:
-                notes.append(
-                    "Molecular specification was retained as text; no structure was displayed."
-                )
+        lost = []
+        _read_link0(first[: route.start()], settings, lost)
         if not allcheck:
             settings["tail"] = sections[3].strip() if len(sections) > 3 else ""
+        if len(sections) > 2:
+            try:
+                rows = _read_molecule(settings, sections[2].splitlines(), lost, notes)
+            except ValueError as exc:
+                notes.append(f"Internal geometry was retained as text: {exc}")
+        _drop_own_wavefunction_name(settings, source_path)
+        if len(jobs) > 1:
+            lost.append("the additional jobs after --Link1--")
+        settings["input_losses"] = lost
     if len(jobs) > 1:
         notes.append(
             "Additional jobs are preserved in the full text; recovered controls describe Job 1."
@@ -619,6 +786,7 @@ class InputLoadingMixin:
         from PySide6.QtCore import QSignalBlocker
 
         self._generated_text = text
+        self._refresh_losses = []
         self._text_override = False
         self._input_text_required = False
         with QSignalBlocker(self.preview_text):
@@ -628,7 +796,28 @@ class InputLoadingMixin:
         if self.persistent_settings is not None:
             self.persistent_settings.pop("input_text", None)
 
+    def _confirm_regeneration(self):
+        """Ask before settings replace a text they cannot reproduce."""
+        from PySide6.QtWidgets import QMessageBox
+
+        losses = getattr(self, "_refresh_losses", [])
+        if not losses:
+            return True
+        reply = QMessageBox.question(
+            self,
+            "Reset/Refresh Preview",
+            "The settings do not hold everything in this input. Writing it again "
+            "would lose or replace:\n\n- "
+            + "\n- ".join(losses)
+            + "\n\nWrite it again from the settings?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
     def refresh_input_preview(self):
+        if not self._confirm_regeneration():
+            return
         self._text_override = False
         self._input_text_required = False
         self.input_settings_widget.setEnabled(True)
@@ -703,6 +892,24 @@ class InputLoadingMixin:
                     ],
                 )
         settings, rows, notes = parsed
+        settings = dict(settings)
+        losses = list(settings.pop("input_losses", []))
+        vectors = settings.pop("translation_vectors", None)
+        unread = (
+            not rows
+            and "route" in settings
+            and not checkpoint_geometry(settings["route"])
+        )
+        if restore_structure:
+            # A file says itself whether it is periodic or ONIOM.
+            settings.setdefault("pbc_enabled", False)
+            settings.setdefault("oniom_enabled", False)
+            if vectors and getattr(self, "structure_panel", None) is not None:
+                from .structure_panel import SOURCE_MOLECULE
+
+                settings["structure_source"] = SOURCE_MOLECULE
+        else:
+            settings.pop("pbc_enabled", None)
         self._close_builder()
         self._input_text_required = False
         self.ui_ready = False
@@ -710,6 +917,13 @@ class InputLoadingMixin:
             if rows and (restore_structure or self.mol is None):
                 try:
                     mol = molecule_from_rows(rows, settings.get("charge", 0))
+                    if vectors:
+                        mol.SetProp(
+                            "moleditpy_cell",
+                            json.dumps(
+                                {"version": 1, "lattice": vectors, "pbc": [True] * 3}
+                            ),
+                        )
                     if restore_structure and self.display_molecule is not None:
                         self.display_molecule(mol)
                     self.mol = mol
@@ -718,6 +932,7 @@ class InputLoadingMixin:
                     self._charge_signature = _charge_signature(mol)
                 except (RuntimeError, ValueError, OverflowError) as exc:
                     notes.append(f"Structure could not be displayed: {exc}")
+                    unread = True
             if self.mol is not None:
                 from .main_dialog import Chem
 
@@ -764,6 +979,13 @@ class InputLoadingMixin:
                     )
             if "xyzfile" in settings:
                 self.xyzfile_name_edit.setText(settings["xyzfile"])
+            if unread:
+                losses.insert(
+                    0,
+                    "the coordinates: they could not be read, and the molecule in "
+                    "the main window would be written instead",
+                )
+            self._refresh_losses = losses
             self._generated_text = self.generate_input_content()
             with QSignalBlocker(self.preview_text):
                 self.preview_text.setPlainText(text)

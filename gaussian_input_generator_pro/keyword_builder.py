@@ -1,4 +1,5 @@
 import logging
+import math
 import re
 
 from PySide6 import QtCore
@@ -56,11 +57,22 @@ _MODRED_LINE_RE = re.compile(
 )
 
 
+_METHOD_NAMES = {name.upper() for name in ALL_GAUSSIAN_METHODS}
+
+
 def format_step_size(value):
     """A scan step with at least two decimals and none of its digits rounded away."""
     text = f"{float(value):.6f}".rstrip("0")
     whole, _, decimals = text.partition(".")
     return f"{whole}.{decimals.ljust(2, '0')}"
+
+
+def _positive_number(text):
+    try:
+        value = float(text)
+    except ValueError:
+        return False
+    return math.isfinite(value) and value > 0
 
 
 def format_modredundant_line(indices, is_scan=False, steps=10, step_size=0.1):
@@ -122,7 +134,57 @@ def _split_route_tokens(route):
 
 
 # Spellings Gaussian accepts for the same route keyword.
-_ROUTE_KEY_ALIASES = {"INT": "INTEGRAL"}
+_ROUTE_KEY_ALIASES = {
+    "INT": "INTEGRAL",
+    "POPULATION": "POP",
+    "SYMM": "SYMMETRY",
+    # The same calculation with or without the Tamm-Dancoff approximation.
+    "TDA": "TD",
+}
+
+# Options of one keyword that exclude each other, for each keyword the
+# controls write. An option in none of the groups stands beside the others.
+_OPTION_GROUPS = {
+    "OPT": (
+        {"TIGHT", "VERYTIGHT", "LOOSE", "EXPERT"},
+        {"TS", "QST2", "QST3"},
+        {"CALCFC", "CALCALL", "READFC", "RCFC", "READCARTESIANFC", "NEWESTMFC"},
+        {"CARTESIAN", "REDUNDANT", "ZMATRIX", "Z-MATRIX"},
+    ),
+    "FREQ": ({"RAMAN", "NORAMAN", "NRAMAN", "NNRAMAN"},),
+    "IRC": (
+        {"CALCFC", "CALCALL", "RCFC", "READFC", "READCARTESIANFC"},
+        {"FORWARD", "REVERSE", "DOWNHILL"},
+    ),
+    "SCF": (
+        {"QC", "XQC", "YQC", "DM"},
+        {"TIGHT", "VERYTIGHT", "SLEAZY", "CONVER"},
+    ),
+    "SCRF": ({"PCM", "IEFPCM", "CPCM", "SMD", "DIPOLE", "IPCM", "SCIPCM", "ONIOMPCM"},),
+    "TD": ({"SINGLETS", "TRIPLETS", "50-50"},),
+    "POP": (
+        {"NBO", "NBOREAD", "NBO6", "NBO6READ", "NBO7", "NBO7READ"},
+        {"MK", "CHELP", "CHELPG", "HLY", "HLYGAT"},
+        {"NONE", "MINIMAL", "REG", "FULL"},
+    ),
+    "NMR": ({"GIAO", "CSGT", "IGAIM", "SINGLEORIGIN"},),
+    "GUESS": ({"READ", "CHECK", "TCHECK", "HARRIS", "HUCKEL", "CORE", "INDO", "AM1"},),
+    "OUTPUT": ({"WFN", "WFX"},),
+    "POLAR": ({"OPTROT", "GAMMA", "DCSHG"},),
+}
+# One value only: a new choice replaces whatever was there.
+_SINGLE_OPTION_KEYS = {"DENSITY", "SYMMETRY", "EMPIRICALDISPERSION"}
+# Options kept when the last control of the keyword is switched off.
+_STANDALONE_OPTION_KEYS = {"SCF", "INTEGRAL"}
+_JOB_KEYS = {"OPT", "FREQ", "IRC", "STABLE", "SCAN"}
+_IRC_FORCE_CONSTANTS = {
+    "CALCFC",
+    "CALCALL",
+    "RCFC",
+    "READFC",
+    "READCARTESIANFC",
+    "RESTART",
+}
 
 
 def _split_route_options(inner):
@@ -143,7 +205,28 @@ def _split_route_options(inner):
         buf += ch
     if buf:
         opts.append(buf)
-    return opts
+    return _join_solvent_names(opts)
+
+
+_SOLVENT_NAMES = {name.casefold(): name for name in GAUSSIAN_SOLVENTS}
+
+
+def _join_solvent_names(opts):
+    """Put a solvent such as N,N-DiMethylFormamide back into one option."""
+    joined = []
+    index = 0
+    while index < len(opts):
+        opt = opts[index]
+        end = index + 1
+        if opt.casefold().startswith("solvent="):
+            for stop in range(len(opts), index + 1, -1):
+                whole = ",".join(opts[index:stop])
+                if whole.split("=", 1)[1].casefold() in _SOLVENT_NAMES:
+                    opt, end = whole, stop
+                    break
+        joined.append(opt)
+        index = end
+    return joined
 
 
 def _parse_route_token(token):
@@ -170,6 +253,8 @@ def _parse_route_token(token):
     else:
         opts = []
     key = name.upper()
+    if key in ("NOSYMM", "NOSYMMETRY"):
+        return "Symmetry", "SYMMETRY", ["None"]
     return name, _ROUTE_KEY_ALIASES.get(key, key), opts
 
 
@@ -193,33 +278,105 @@ def _option_key(opt):
     return opt.split("=", 1)[0].upper() if "=" in opt else None
 
 
-def _merge_route_options(opts, extras):
-    """Add *extras* to *opts*; an ``x=`` extra replaces the builder's ``x=``."""
+def _canonical_option(key, opt):
+    """One spelling for an option Gaussian accepts in several."""
+    text = opt.upper()
+    if key == "INTEGRAL":
+        text = text.removeprefix("GRID=")
+        return {"FINE": "FINEGRID"}.get(text, text)
+    if key == "POP" and text == "REGULAR":
+        return "REG"
+    return text
+
+
+def _options_conflict(key, new, old):
+    """True when choosing *new* takes the place of *old*."""
+    new, old = _canonical_option(key, new), _canonical_option(key, old)
+    if new == old:
+        return True
+    if key == "INTEGRAL":
+        grids = {grid.upper() for grid in GRID_OPTIONS} | {"COARSE", "COARSEGRID"}
+        return new in grids and (old in grids or old.isdigit())
+    if key in _SINGLE_OPTION_KEYS:
+        return True
+    if "=" in new and new.split("=", 1)[0] == old.split("=", 1)[0]:
+        return True
+    new, old = new.split("=", 1)[0], old.split("=", 1)[0]
+    return any(new in group and old in group for group in _OPTION_GROUPS.get(key, ()))
+
+
+def _merge_route_options(key, opts, extras, chosen=()):
+    """Add *extras* to the options a control wrote.
+
+    An ``x=`` extra replaces the control's ``x=``, which could not show it,
+    but nothing in *chosen*, set after the route was read, gives way.
+    """
     merged = list(opts)
     for extra in extras:
-        key = _option_key(extra)
-        if key is not None:
-            same = [i for i, o in enumerate(merged) if _option_key(o) == key]
+        if any(_options_conflict(key, new, extra) for new in chosen):
+            continue
+        option = _option_key(extra)
+        if option is not None:
+            same = [i for i, o in enumerate(merged) if _option_key(o) == option]
             if same:
                 merged[same[0]] = extra
                 continue
-        if extra.upper() not in {o.upper() for o in merged}:
+        if _canonical_option(key, extra) not in {
+            _canonical_option(key, o) for o in merged
+        }:
             merged.append(extra)
     return merged
 
 
+def _route_token(name, opts):
+    return f"{name}=({', '.join(opts)})" if opts else name
+
+
 def _apply_route_residual(dialog, route_parts):
     """Put back what parse_route read but the controls cannot express."""
-    extras = getattr(dialog, "_route_extra_opts", {}) or {}
+    extras = dict(getattr(dialog, "_route_extra_opts", {}) or {})
+    as_read = getattr(dialog, "_route_as_read", {}) or {}
+    passthrough = list(getattr(dialog, "_route_passthrough", []) or [])
+    if passthrough and dialog.job_type.currentText() != getattr(
+        dialog, "_route_job", dialog.job_type.currentText()
+    ):
+        # Another job was chosen: the old one's keywords go with it.
+        passthrough = [
+            token
+            for token in passthrough
+            if (_parse_route_token(token) or ("", ""))[1] not in _JOB_KEYS
+        ]
+    unwritten = []
+    for token in passthrough:
+        parsed = _parse_route_token(token)
+        if parsed is None:
+            unwritten.append((None, token))
+        else:
+            unwritten.append((parsed[1], token))
     out = []
+    written = set()
     for part in route_parts:
         parsed = _parse_route_token(part)
-        if parsed is not None and extras.get(parsed[1]):
+        if parsed is not None:
             name, key, opts = parsed
-            merged = _merge_route_options(opts, extras[key])
-            part = f"{name}=({', '.join(merged)})"
+            written.add(key)
+            more = list(extras.get(key, []))
+            for other, token in unwritten:
+                if other == key:
+                    more.extend(_parse_route_token(token)[2])
+            if more:
+                before = {o.upper() for o in as_read.get(key, [])}
+                chosen = [o for o in opts if o.upper() not in before]
+                merged = _merge_route_options(key, opts, more, chosen)
+                if merged != opts:
+                    part = _route_token(name, merged)
         out.append(part)
-    for token in getattr(dialog, "_route_passthrough", []) or []:
+    for key in _STANDALONE_OPTION_KEYS:
+        if extras.get(key) and key not in written:
+            out.append(_route_token(key.title() if key != "SCF" else key, extras[key]))
+    for key, token in unwritten:
+        if key in written and key is not None:
+            continue
         if token.casefold() not in {p.casefold() for p in out}:
             out.append(token)
     return out
@@ -231,6 +388,8 @@ def _compute_route_residual(dialog, route):
     dialog._route_passthrough = []
     original = _route_keywords(route)
     rebuilt = _route_keywords(dialog.preview_str)
+    dialog._route_as_read = {key: opts for key, (_t, _n, opts) in rebuilt.items()}
+    dialog._route_job = dialog.job_type.currentText()
     for key, (token, _name, opts) in original.items():
         represented = {
             dialog.method_name.currentText().upper(),
@@ -241,10 +400,35 @@ def _compute_route_residual(dialog, route):
         if key not in rebuilt:
             dialog._route_passthrough.extend(_split_route_tokens(token))
             continue
-        kept = {o.upper() for o in rebuilt[key][2]}
-        missing = [o for o in opts if o.upper() not in kept]
+        kept = {_canonical_option(key, o) for o in rebuilt[key][2]}
+        missing = [o for o in opts if _canonical_option(key, o) not in kept]
         if missing:
             dialog._route_extra_opts[key] = missing
+
+
+def _route_with_keyword(route, keyword):
+    """*route* with *keyword* chosen: what contradicts it gives way."""
+    chosen = {
+        parsed[1]: parsed
+        for parsed in map(_parse_route_token, _split_route_tokens(keyword))
+        if parsed is not None
+    }
+    drop = set()
+    if _JOB_KEYS & set(chosen):
+        drop = _JOB_KEYS - set(chosen)
+        if "OPT" in chosen and "OPT" in _route_keywords(route):
+            drop.discard("FREQ")  # Opt Freq stays a frequency job as well
+    out = []
+    for token in _split_route_tokens(route):
+        parsed = _parse_route_token(token)
+        if parsed is not None and parsed[1] in drop:
+            continue
+        if parsed is not None and parsed[1] in chosen:
+            name, key, opts = chosen.pop(parsed[1])
+            token = _route_token(name, _merge_route_options(key, opts, parsed[2], opts))
+        out.append(token)
+    out.extend(_route_token(name, opts) for name, _key, opts in chosen.values())
+    return " ".join(out)
 
 
 def _snapshot_controls(dialog):
@@ -442,9 +626,13 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
 
         self.second_basis = QLineEdit()
         self.second_basis.setPlaceholderText(
-            "optional second basis for // compound model chemistry"
+            "optional method/basis of the geometry, e.g. B3LYP/6-31G(d)"
         )
-        layout.addRow("Second Basis (//):", self.second_basis)
+        self.second_basis.setToolTip(
+            "What follows // in the route: the level the geometry was optimized "
+            "at. A basis set alone means the same method as above."
+        )
+        layout.addRow("Geometry level (//):", self.second_basis)
 
         self.tab_method.setLayout(layout)
 
@@ -520,6 +708,11 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
         self.irc_group = QGroupBox("IRC Options")
         irc_layout = QHBoxLayout()
         self.irc_calcfc = QCheckBox("CalcFC")
+        self.irc_calcfc.setToolTip(
+            "An IRC needs initial force constants. Without CalcFC the route has "
+            "to say where they come from, e.g. RCFC."
+        )
+        self.irc_calcfc.setChecked(True)
         self.irc_maxpoints = QSpinBox()
         self.irc_maxpoints.setRange(0, 999)
         self.irc_maxpoints.setSpecialValueText("(default)")
@@ -544,6 +737,22 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
         self.solvent.setEditable(True)
         self.solvent.addItems(GAUSSIAN_SOLVENTS)
         layout.addRow("Solvent:", self.solvent)
+
+        self.dipole_radius = QLineEdit()
+        self.dipole_radius.setPlaceholderText("cavity radius in Angstrom")
+        self.dipole_radius.setToolTip(
+            "The Dipole (Onsager) model needs the radius of the solute; a "
+            "Volume job gives an estimate."
+        )
+        layout.addRow("Radius a0 (Dipole only):", self.dipole_radius)
+        self.dipole_note = QLabel(
+            "Dipole needs a radius: give a number above, or a line with the "
+            "radius and the dielectric constant in Additional Input."
+        )
+        self.dipole_note.setWordWrap(True)
+        self.dipole_note.setStyleSheet("color: #b35900;")
+        self.dipole_note.setVisible(False)
+        layout.addRow(self.dipole_note)
 
         self.dispersion = QComboBox()
         self.dispersion.addItems(DISPERSION_OPTIONS)
@@ -839,7 +1048,7 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
                 steps = int(steps_item.text()) if steps_item else 10
                 step_size = float(step_item.text()) if step_item else 0.1
             except ValueError:
-                steps, step_size = 10, 0.1
+                steps, step_size = 10, 0.1  # preview only: Apply refuses the row
 
             try:
                 lines.append(
@@ -848,6 +1057,74 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
             except ValueError as _e:
                 logging.warning("get_modredundant_lines: %s", _e)
         return lines
+
+    def _unreadable_constraint_cells(self):
+        """(row, column) of every cell that is no atom list, count or step."""
+        cells = []
+        for row in range(self.constraint_table.rowCount()):
+            text = {
+                column: item.text().strip() if item is not None else ""
+                for column in (1, 4, 5)
+                for item in [self.constraint_table.item(row, column)]
+            }
+            atoms = text[1].split()
+            if (
+                not 1 <= len(atoms) <= 4
+                or len(set(atoms)) != len(atoms)
+                or not all(atom.isdecimal() and int(atom) >= 1 for atom in atoms)
+            ):
+                cells.append((row, 1))
+            holder = self.constraint_table.cellWidget(row, 3)
+            scan = holder.findChild(QCheckBox) if holder is not None else None
+            if scan is None or not scan.isChecked():
+                continue
+            if not text[4].isdecimal() or int(text[4]) < 1:
+                cells.append((row, 4))
+            try:
+                step = float(text[5])
+                readable = math.isfinite(step) and float(format_step_size(step)) != 0
+            except ValueError:
+                readable = False
+            if not readable:
+                cells.append((row, 5))
+        return cells
+
+    def _constraints_are_readable(self):
+        """Mark the cells Apply cannot use and say so; True when there are none."""
+        from PySide6.QtGui import QBrush, QColor
+        from PySide6.QtWidgets import QMessageBox
+
+        cells = self._unreadable_constraint_cells()
+        blocked = self.constraint_table.blockSignals(True)
+        try:
+            for row in range(self.constraint_table.rowCount()):
+                for column in (1, 4, 5):
+                    item = self.constraint_table.item(row, column)
+                    if item is not None:
+                        item.setBackground(
+                            QBrush(QColor("#FFDDDD"))
+                            if (row, column) in cells
+                            else QBrush()
+                        )
+        finally:
+            self.constraint_table.blockSignals(blocked)
+        if not cells:
+            return True
+        self.tabs.setCurrentWidget(self.tab_constraints)
+        names = {1: "Atoms", 4: "Steps", 5: "Step Size"}
+        QMessageBox.warning(
+            self,
+            "Constraints/Scan",
+            "These entries cannot be used:\n"
+            + "\n".join(
+                f"- row {row + 1}, {names[column]}: "
+                f"{self.constraint_table.item(row, column).text()!r}"
+                for row, column in cells
+            )
+            + "\n\nSteps is a whole number and Step Size a number with a decimal "
+            "point, not zero. Atoms are 1 to 4 different atom numbers.",
+        )
+        return False
 
     # ------------------------------------------------------------------
     # State save/restore (for reopening the non-modal dialog in sync)
@@ -889,6 +1166,7 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
             self.irc_maxpoints,
             self.solv_model,
             self.solvent,
+            self.dipole_radius,
             self.dispersion,
             self.pop_combo,
             self.density_chk,
@@ -925,7 +1203,9 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
         method_text = self.method_name.currentText().upper()
         is_semi = method_text in [m.upper() for m in SEMI_EMPIRICAL_METHODS]
         self.basis_set.setEnabled(not is_semi)
-        self.second_basis.setEnabled(not is_semi)
+        self.second_basis.setEnabled(
+            not is_semi or "/" in str(self.second_basis.text())
+        )
 
         job_txt = self.job_type.currentText()
         is_opt = "Opt" in job_txt or "Scan" in job_txt
@@ -937,6 +1217,12 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
 
         is_solvated = self.solv_model.currentText() != "None"
         self.solvent.setEnabled(is_solvated)
+        if hasattr(self, "dipole_note"):
+            is_dipole = self.solv_model.currentText() == "Dipole"
+            self.dipole_radius.setEnabled(is_dipole)
+            self.dipole_note.setVisible(
+                is_dipole and not _positive_number(self.dipole_radius.text())
+            )
 
     # ------------------------------------------------------------------
     # Route construction
@@ -988,13 +1274,17 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
         method_upper = method.upper()
         is_semi = method_upper in [m.upper() for m in SEMI_EMPIRICAL_METHODS]
 
+        second = self.second_basis.text().strip()
         if is_semi:
-            route_parts.append(method)
+            route_parts.append(f"{method}//{second}" if "/" in second else method)
         else:
             basis = self.basis_set.currentText()
             mb = f"{method}/{basis}" if method and basis else method or basis
-            second = self.second_basis.text().strip()
-            if second:
+            if second.startswith("//"):
+                mb += f"{second}"
+            elif "/" in second or second.upper() in _METHOD_NAMES:
+                mb += f"//{second}"
+            elif second:
                 mb += f"//{method}/{second}"
             route_parts.append(mb)
 
@@ -1081,7 +1371,10 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
         solv = self.solv_model.currentText()
         if solv != "None":
             scrf_opts = [solv]
-            if solv != "Dipole":
+            radius = getattr(self, "dipole_radius", None)
+            if solv == "Dipole" and radius and _positive_number(radius.text()):
+                scrf_opts.append(f"A0={radius.text().strip()}")
+            if solv != "Dipole" or len(scrf_opts) > 1:
                 scrf_opts.append(f"Solvent={self.solvent.currentText()}")
             route_parts.append(f"SCRF=({', '.join(scrf_opts)})")
 
@@ -1161,6 +1454,8 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
         super().closeEvent(event)
 
     def accept(self):
+        if not self._constraints_are_readable():
+            return
         self.disable_picking()
         super().accept()
 
@@ -1177,6 +1472,7 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
         # so a keyword the user deleted by hand is not resurrected.
         self._route_extra_opts = {}
         self._route_passthrough = []
+        self._route_as_read = {}
         self._search_extra_keywords = []
         self.ui_ready = False
         try:
@@ -1226,13 +1522,15 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
                 mb = t
                 second = ""
                 if "//" in mb:
-                    mb, second_full = mb.split("//", 1)
-                    if "/" in second_full:
-                        second = second_full.split("/", 1)[1]
+                    mb, second = mb.split("//", 1)
+                    if "/" not in second and second.upper() not in _METHOD_NAMES:
+                        second = "//" + second  # no basis set: a method
                 if "/" in mb:
                     method, basis = mb.split("/", 1)
                     self.method_name.setCurrentText(method)
                     self.basis_set.setCurrentText(basis)
+                else:
+                    self.method_name.setCurrentText(mb)
                 if second:
                     self.second_basis.setText(second)
                 break
@@ -1250,8 +1548,6 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
                 }:
                     self.basis_set.setCurrentText(token)
                     break
-
-        route_upper = route.upper()
 
         # Job type, from the parsed keywords rather than substrings: "TS"
         # also occurs inside "NStates", and "Opt=TS" has no parentheses.
@@ -1295,125 +1591,131 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
                 if mc:
                     self.opt_maxcycles.setValue(int(mc.group(1)))
 
-        # Freq options
-        m_freq = re.search(r"FREQ\s*=\s*\(([^)]*)\)", route_upper)
-        if m_freq:
-            opts = [o.strip() for o in m_freq.group(1).split(",")]
-            self.freq_raman.setChecked("RAMAN" in opts)
-            self.freq_noraman.setChecked("NORAMAN" in opts)
-            self.freq_vcd.setChecked("VCD" in opts)
-            self.freq_anharm.setChecked("ANHARMONIC" in opts)
+        def options(key):
+            """The keyword's options in one spelling, or None without it."""
+            if key not in keywords:
+                return None
+            return [_canonical_option(key, o) for o in keywords[key][2]]
 
-        # IRC options
-        m_irc = re.search(r"IRC\s*=\s*\(([^)]*)\)", route_upper)
-        if m_irc:
-            opts = [o.strip() for o in m_irc.group(1).split(",")]
-            self.irc_calcfc.setChecked("CALCFC" in opts)
+        def number(opts, name):
             for o in opts:
-                mp = re.match(r"MAXPOINTS=(\d+)", o)
-                if mp:
-                    self.irc_maxpoints.setValue(int(mp.group(1)))
+                match = re.fullmatch(rf"{name}=(\d+)", o)
+                if match:
+                    return int(match.group(1))
+            return None
 
-        # Solvation
-        m_scrf = re.search(r"SCRF\s*=\s*\(([^)]*)\)", route_upper)
-        if m_scrf:
-            opts = [o.strip() for o in m_scrf.group(1).split(",")]
+        # Freq options
+        opts = options("FREQ") or []
+        self.freq_raman.setChecked("RAMAN" in opts)
+        self.freq_noraman.setChecked("NORAMAN" in opts)
+        self.freq_vcd.setChecked("VCD" in opts)
+        self.freq_anharm.setChecked("ANHARMONIC" in opts)
+
+        # IRC options. A route without a source of force constants cannot
+        # run, so CalcFC, the default, stays on for it.
+        opts = options("IRC")
+        if opts is not None:
+            self.irc_calcfc.setChecked(
+                "CALCFC" in opts or not _IRC_FORCE_CONSTANTS & set(opts)
+            )
+            points = number(opts, "MAXPOINTS")
+            if points is not None:
+                self.irc_maxpoints.setValue(points)
+
+        # Solvation. A model without a control (SCIPCM, ...) stays as text.
+        opts = options("SCRF")
+        if opts is not None:
+            names = {o.split("=", 1)[0] for o in opts}
             for model in SOLVATION_MODELS:
                 if model != "None" and model.upper() in opts:
                     self.solv_model.setCurrentText(model)
                     break
-            for o in opts:
-                ms = re.match(r"SOLVENT=(.+)", o)
-                if ms:
-                    self.solvent.setCurrentText(ms.group(1).title())
+            else:
+                if not names & _OPTION_GROUPS["SCRF"][0] and "CHECK" not in names:
+                    self.solv_model.setCurrentText("IEFPCM")  # Gaussian's default
+            self.solvent.setCurrentText("Water")  # and its default solvent
+            for o in keywords["SCRF"][2]:
+                name, _, value = o.partition("=")
+                if name.upper() == "SOLVENT" and value:
+                    self.solvent.setCurrentText(
+                        _SOLVENT_NAMES.get(value.casefold(), value)
+                    )
+                elif name.upper() == "A0" and hasattr(self, "dipole_radius"):
+                    self.dipole_radius.setText(value)
 
         # Dispersion
-        m_disp = re.search(r"EMPIRICALDISPERSION\s*=\s*(\w+)", route_upper)
-        if m_disp:
-            val = m_disp.group(1)
-            for opt in DISPERSION_OPTIONS:
-                if opt.upper() == val:
-                    self.dispersion.setCurrentText(opt)
-                    break
+        opts = options("EMPIRICALDISPERSION") or []
+        for opt in DISPERSION_OPTIONS:
+            if opt != "None" and opt.upper() in opts:
+                self.dispersion.setCurrentText(opt)
+                break
 
-        # Pop
-        m_pop = re.search(r"POP\s*=\s*(\w+)", route_upper)
-        if m_pop:
-            val = m_pop.group(1)
+        # Pop: the first option the list offers; others are kept beside it.
+        opts = options("POP") or []
+        for o in opts:
             for opt in POP_OPTIONS:
-                if opt.upper() == val:
+                if opt != "None" and opt.upper() == o:
                     self.pop_combo.setCurrentText(opt)
                     break
+            else:
+                continue
+            break
 
-        if "DENSITY=CURRENT" in route_upper:
+        if options("DENSITY") in ([], ["CURRENT"]):
             self.density_chk.setChecked(True)
 
-        if "NOSYMM" in route_upper:
+        opts = options("SYMMETRY") or []
+        if "NONE" in opts:
             self.symmetry_combo.setCurrentIndex(2)
-        elif "SYMMETRY=LOOSE" in route_upper:
+        elif "LOOSE" in opts:
             self.symmetry_combo.setCurrentIndex(1)
 
         # Int=UltraFine, Integral(UltraFine) and Int=(Grid=UltraFine) all name
         # the same grid.
-        int_opts = [
-            o.upper().split("=", 1)[-1]
-            for o in keywords.get("INTEGRAL", (None, None, []))[2]
-        ]
+        opts = options("INTEGRAL") or []
         for grid in GRID_OPTIONS:
-            if grid != "Default" and grid.upper() in int_opts:
+            if grid != "Default" and grid.upper() in opts:
                 self.grid_combo.setCurrentText(grid)
                 break
 
-        m_td = re.search(r"\b(TD|TDA)\s*=\s*\(([^)]*)\)", route_upper)
-        if m_td:
-            self.td_method.setCurrentText(m_td.group(1))
-            opts = [o.strip() for o in m_td.group(2).split(",")]
-            for o in opts:
-                mn = re.match(r"NSTATES=(\d+)", o)
-                if mn:
-                    self.td_nstates.setValue(int(mn.group(1)))
-                mr = re.match(r"ROOT=(\d+)", o)
-                if mr:
-                    self.td_root.setValue(int(mr.group(1)))
-            if "SINGLETS" in opts:
-                self.td_states_type.setCurrentText("Singlets")
-            elif "TRIPLETS" in opts:
-                self.td_states_type.setCurrentText("Triplets")
-            elif "50-50" in opts:
-                self.td_states_type.setCurrentText("50-50")
+        opts = options("TD")
+        if opts is not None:
+            self.td_method.setCurrentText(keywords["TD"][1].upper())
+            # Three states is what Gaussian solves for when none are given.
+            self.td_nstates.setValue(number(opts, "NSTATES") or 3)
+            root = number(opts, "ROOT")
+            if root is not None:
+                self.td_root.setValue(root)
+            for states in ("Singlets", "Triplets", "50-50"):
+                if states.upper() in opts:
+                    self.td_states_type.setCurrentText(states)
+                    break
 
         # The checkbox writes NMR=GIAO, so only GIAO (the default) maps onto
         # it; NMR=CSGT etc. are carried through verbatim instead.
-        nmr_opts = [o.upper() for o in keywords.get("NMR", (None, None, ["X"]))[2]]
-        if "NMR" in keywords and set(nmr_opts) <= {"GIAO"}:
+        opts = options("NMR")
+        if opts is not None and set(opts) <= {"GIAO"}:
             self.nmr_chk.setChecked(True)
-        if re.search(r"\bPOLAR\b", route_upper):
+        if "POLAR" in keywords:
             self.polar_chk.setChecked(True)
 
-        if "OUTPUT=WFN" in route_upper:
+        opts = options("OUTPUT") or []
+        if "WFN" in opts:
             self.output_combo.setCurrentText("WFN")
-        elif "OUTPUT=WFX" in route_upper:
+        elif "WFX" in opts:
             self.output_combo.setCurrentText("WFX")
-        if "GFINPUT" in route_upper:
+        if "GFINPUT" in keywords:
             self.gfinput_chk.setChecked(True)
 
-        m_scf = re.search(r"SCF\s*=\s*\(([^)]*)\)", route_upper)
-        if m_scf:
-            opts = [o.strip() for o in m_scf.group(1).split(",")]
-            self.scf_xqc.setChecked("XQC" in opts)
-            self.scf_tight.setChecked("TIGHT" in opts)
-        elif "SCF=TIGHT" in route_upper:
-            self.scf_tight.setChecked(True)
-        elif "SCF=XQC" in route_upper:
-            self.scf_xqc.setChecked(True)
+        opts = options("SCF") or []
+        self.scf_xqc.setChecked("XQC" in opts)
+        self.scf_tight.setChecked("TIGHT" in opts)
 
-        m_guess = re.search(r"GUESS\s*=\s*\(?(\w+)", route_upper)
-        if m_guess:
-            val = m_guess.group(1)
-            for opt in SCF_GUESS_OPTIONS:
-                if opt.upper() == val:
-                    self.scf_guess.setCurrentText(opt)
-                    break
+        opts = options("GUESS") or []
+        for opt in SCF_GUESS_OPTIONS:
+            if opt.upper() in opts:
+                self.scf_guess.setCurrentText(opt)
+                break
 
     def setup_search_tab(self):
         layout = QVBoxLayout()
@@ -1618,6 +1920,9 @@ class GaussianRouteBuilderDialog(Dialog3DPickingMixin, QDialog):
 
         if not applied_to_control:
             self._add_search_keyword(keyword)
+            if getattr(self, "preview_str", ""):
+                # Through the parser, so that the controls show the choice.
+                self.parse_route(_route_with_keyword(self.preview_str, keyword))
         self.update_preview()
         if btn is not None and hasattr(btn, "setText"):
             btn.setText("Applied!")
