@@ -4,7 +4,8 @@ import math
 import os
 import re
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6 import QtCore
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -1097,7 +1098,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         """Coming back from the main window: show the molecule as it is now."""
         handled = super().event(event)
         # A closed dialog must not draw into the host.
-        if event.type() == QEvent.Type.WindowActivate and self.isVisible():
+        if event.type() == QtCore.QEvent.Type.WindowActivate and self.isVisible():
             self._follow_molecule()
         return handled
 
