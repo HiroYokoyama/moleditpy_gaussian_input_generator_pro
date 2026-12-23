@@ -230,6 +230,44 @@ class TestPbcMoleculeSource(_PeriodicTestCase):
         self.assertAlmostEqual(float(tvs[0].split()[1]), expected_bohr, places=3)
 
 
+class TestPbcInputLoadedAgain(_PeriodicTestCase):
+    def test_own_periodic_output_is_read_with_its_cell(self):
+        dlg = self._pbc_dialog(padding=4.0)
+        dlg.structure_panel.repeat_spins[0].setValue(2)
+        text = dlg.generate_input_content()
+        other = self._pbc_dialog(padding=9.0)
+        other.structure_panel.repeat_spins[1].setValue(3)
+        other.restore_input_text(text)
+        self.assertTrue(other.pbc_enable.isChecked())
+        self.assertEqual(other.mol.GetNumAtoms(), 6)
+        other.refresh_input_preview()
+        again = other.preview_text.toPlainText()
+        self.assertEqual(_tv_lines(again), _tv_lines(text))
+        self.assertEqual(
+            again.split("\n\n")[2].splitlines(), text.split("\n\n")[2].splitlines()
+        )
+
+    def test_a_molecular_file_ends_the_periodic_job(self):
+        dlg = self._pbc_dialog()
+        dlg.restore_input_text("# HF/STO-3G\n\nt\n\n0 1\nH 0 0 0\nH 0 0 1\n\n")
+        dlg.refresh_input_preview()
+        self.assertEqual(_tv_lines(dlg.preview_text.toPlainText()), [])
+
+
+class TestPbcChargeOfLargeSupercell(_PeriodicTestCase):
+    def test_charge_and_multiplicity_are_not_cut_off(self):
+        mol = Chem.AddHs(Chem.MolFromSmiles("[NH4+].[CH3]"))
+        AllChem.EmbedMolecule(mol, randomSeed=3)
+        dlg = self._pbc_dialog(mol=mol)
+        for spin, value in zip(dlg.structure_panel.repeat_spins, (3, 2, 2)):
+            spin.setValue(value)
+        dlg.structure_panel._commit_repeats()
+        dlg.update_preview()
+        self.assertEqual(dlg.charge_spin.value(), 12)
+        self.assertEqual(dlg.mult_spin.value(), 13)
+        self.assertIn("\n12 13\n", dlg.generate_input_content())
+
+
 class TestPbcRecordedCellSource(_PeriodicTestCase):
     """A molecule carrying a moleditpy_cell record (written by the Cell
     Editor, an analyzer or the MD suite) supplies its own cell: the panel

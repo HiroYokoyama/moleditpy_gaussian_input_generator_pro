@@ -170,6 +170,62 @@ class TestInputLoading(_RealDialogTestCase):
             assert not dialog.load_input_file(str(valid))
         assert dialog.preview_text.toPlainText() == INPUT
 
+    def refresh(self, dialog, answer="Yes"):
+        """Refresh with an answer to the question; returns the question's text."""
+        with patch.object(
+            sys.modules["PySide6.QtWidgets"].QMessageBox,
+            "question",
+            return_value=getattr(
+                main_dialog_mod.QMessageBox.StandardButton, answer
+            ),
+        ) as question:
+            dialog.refresh_input_preview()
+        return question.call_args.args[2] if question.called else ""
+
+    def test_unread_coordinates_are_not_replaced_without_asking(self):
+        text = "# HF/STO-3G\n\nt\n\n0 1\nH 1 unresolved\nQq 0 0\n\n"
+        dialog = self.make_dialog({}, mol=_make_water())
+        dialog.restore_input_text(text)
+        assert "could not be read" in self.refresh(dialog, "No")
+        assert dialog.preview_text.toPlainText() == text
+        assert "could not be read" in self.refresh(dialog)
+        assert dialog.preview_text.toPlainText() != text
+        assert self.refresh(dialog) == ""
+
+    def test_what_the_settings_cannot_hold_is_named_before_a_rewrite(self):
+        dialog = self.make_dialog({})
+        dialog.restore_input_text(
+            "# HF/STO-3G Opt\n\nt\n\n0,1\nO -1 0 0 0\nH(Iso=2) 0 0 1\nH 0 1 0\n\n"
+        )
+        question = self.refresh(dialog)
+        assert "freeze codes" in question and "isotope" in question
+        assert dialog.mol.GetNumAtoms() == 3
+
+    def test_checkpoint_geometry_needs_no_question(self):
+        dialog = self.make_dialog({}, mol=_make_water())
+        dialog.restore_input_text("# HF/STO-3G Geom=Check\n\nt\n\n0 1\n\n")
+        assert self.refresh(dialog) == ""
+
+    def test_loading_a_plain_file_switches_pbc_and_oniom_off(self):
+        state = {}
+        dialog = self.make_dialog(state, mol=_make_water())
+        dialog.oniom_enable.setChecked(True)
+        dialog.pbc_enable.setChecked(True)
+        dialog.restore_input_text("# HF/STO-3G\n\nt\n\n0 1\nH 0 0 0\nH 0 0 1\n\n")
+        assert not dialog.oniom_enable.isChecked()
+        assert not dialog.pbc_enable.isChecked()
+        assert state["pbc_enabled"] is False and state["oniom_enabled"] is False
+        dialog.refresh_input_preview()
+        assert dialog.preview_text.toPlainText().startswith("%nprocshared")
+
+    def test_memory_in_words_is_written_as_it_was_read(self):
+        dialog = self.make_dialog({})
+        dialog.restore_input_text(
+            "%mem=32000000\n# HF/STO-3G\n\nt\n\n0 1\nH 0 0 0\nH 0 0 1\n\n"
+        )
+        dialog.refresh_input_preview()
+        assert "%mem=32000000\n" in dialog.preview_text.toPlainText()
+
     def project_roundtrip(self, state):
         from .test_input_json import project_writer
 

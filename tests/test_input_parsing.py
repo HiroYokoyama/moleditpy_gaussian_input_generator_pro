@@ -165,3 +165,100 @@ def test_input_encoding_failure_keeps_previous_file(tmp_path):
         loader.write_input(destination, "invalid \ud800")
     assert destination.read_text(encoding="utf-8") == "previous input"
     assert list(tmp_path.iterdir()) == [destination]
+
+
+def gaussian(molecule, route="# HF/STO-3G", link0="", tail="", path=""):
+    text = f"{link0}{route}\n\ntitle\n\n{molecule}\n\n{tail}"
+    return loader.parse_input(text, "gaussian", path)
+
+
+@pytest.mark.parametrize(
+    "molecule,lost",
+    [
+        ("0,1\nO 0 0 0\nH 0 0 1", ""),
+        ("0 1\nO1 0 0 0\nH2 0 0 1 ! end", ""),
+        ("0 1\nO 0 0 0\nH(Iso=2) 0 0 1", "isotope"),
+        ("0 1\nO -1 0 0 0\nH 0 0 0 1", "freeze"),
+        ("0 1\nO-OW--0.8 0 0 0\nH-HW-0.4 0 0 1", "atom types"),
+        ("0 1 0 1 0 1\nO(Fragment=1) 0 0 0\nH(Fragment=2) 0 0 1", "fragments"),
+    ],
+)
+def test_gaussian_atom_lines_and_what_a_rewrite_would_lose(molecule, lost):
+    settings, rows, _ = gaussian(molecule)
+    assert rows == [("O", 0, 0, 0), ("H", 0, 0, 1)]
+    assert (settings["charge"], settings["mult"]) == (0, 1)
+    assert lost in " ".join(settings["input_losses"])
+    assert bool(lost) == bool(settings["input_losses"])
+
+
+def test_inline_variables_are_read():
+    settings, rows, notes = gaussian(
+        "0 1\nO\nH 1 B2\nH 1 B3 2 A3\nVariables:\nB2=0.96\nB3=0.96\nA3=104.5",
+        tail="B 1 2 F\n\n",
+    )
+    assert len(rows) == 3 and not notes
+    assert settings["coord_format"] == "Z-Matrix (variables)"
+    assert settings["tail"] == "B 1 2 F"
+
+
+def test_variable_sections_leave_the_tail():
+    settings, rows, _ = gaussian(
+        "0 1\nO\nH 1 R\nH 1 R 2 A", tail="R 0.96\n\nA 104.5\n\nH O 0\nSTO-3G\n****\n\n"
+    )
+    assert len(rows) == 3
+    assert settings["tail"] == "H O 0\nSTO-3G\n****"
+    settings, _, _ = gaussian("0 1\nO\nH 1 0.96", tail="H 0\nSTO-3G\n****\n\n")
+    assert settings["tail"] == "H 0\nSTO-3G\n****"
+    assert settings["coord_format"] == "Z-Matrix"
+
+
+def test_translation_vectors_are_not_atoms():
+    molecule = "0 1\nH 0 0 0\nTV 2 0 0\nTV 0 3 0\nTV 0 0 4"
+    settings, rows, _ = gaussian(molecule, "# PBEPBE/STO-3G Units=Bohr")
+    assert len(rows) == 1 and settings["pbc_enabled"]
+    assert settings["translation_vectors"][2][2] == pytest.approx(4 * 0.529177210903)
+    settings, rows, _ = gaussian("0 1\nH 0 0 0\nTV 2 0 0")
+    assert len(rows) == 1 and "pbc_enabled" not in settings
+    assert "translation vectors" in settings["input_losses"][0]
+
+
+def test_oniom_with_one_charge_pair_and_freeze_codes():
+    settings, rows, _ = gaussian(
+        "0 1\nC 0 0.1 0.2 0.3 H\nC -1 1.1 0.2 0.3 L H 1\nH -1 2 0 0 L",
+        "# ONIOM(HF/STO-3G:UFF)",
+    )
+    assert rows[0] == ("C", 0.1, 0.2, 0.3) and rows[1] == ("C", 1.1, 0.2, 0.3)
+    assert settings["oniom_high_atoms"] == [0]
+    assert (settings["oniom_model_charge"], settings["oniom_model_mult"]) == (0, 1)
+    assert len(settings["input_losses"]) == 1 and "freeze" in settings["input_losses"][0]
+
+
+def test_oniom_details_the_panel_cannot_hold_are_named():
+    settings, rows, _ = gaussian(
+        "0 1 0 1 1 2\nC 0 0 0\nC 1.5 0 0 L F 1 0.7",
+        "# ONIOM(HF/STO-3G:UFF)",
+    )
+    assert len(rows) == 2 and settings["oniom_high_atoms"] == [0]
+    lost = " ".join(settings["input_losses"])
+    for word in ("different levels", "other than H", "scale factors"):
+        assert word in lost
+
+
+def test_memory_without_a_unit_and_cpu_lists():
+    settings, _, _ = gaussian(
+        "0 1\nH 0 0 0", link0="%mem=32000000\n%cpu=0,2,4-7\n%rwf=big.rwf\n"
+    )
+    assert (settings["mem_val"], settings["mem_unit"]) == (32000000, "words")
+    assert settings["nproc"] == 6
+    assert len(settings["input_losses"]) == 2 and "%rwf" in settings["input_losses"]
+    settings, _, _ = gaussian("0 1\nH 0 0 0", link0="%mem=4294967296\n")
+    assert (settings["mem_val"], settings["mem_unit"]) == (32768, "MB")
+
+
+def test_the_wavefunction_name_of_the_file_itself_is_not_kept_as_tail():
+    route = "# HF/Gen Output=WFN"
+    tail = "H 0\nSTO-3G\n****\n\njob.wfn\n\n"
+    settings, _, _ = gaussian("0 2\nH 0 0 0", route, tail=tail, path="/x/job.gjf")
+    assert settings["tail"] == "H 0\nSTO-3G\n****"
+    settings, _, _ = gaussian("0 2\nH 0 0 0", route, tail=tail, path="/x/new.gjf")
+    assert settings["tail"].endswith("job.wfn")
