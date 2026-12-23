@@ -3,6 +3,40 @@
 Compiled from the GitHub release notes, pull requests and git history. Dates
 are those of the GitHub releases.
 
+## 2.5.5 — 2026-12-23
+
+Uses moleditpy-periodic-shared 1.6.1 (1.5.0 before).
+
+### Wrong results
+
+Each affected 2.5.4 and earlier unless a version is given.
+
+- **A molecule edited while the dialog is open** (atoms moved in the 3D view, an
+  optimizer working in place) was saved with its old geometry, periodic or not.
+  The dialog now looks again when you return to it and before it saves or
+  submits. An input you edited by hand is left alone.
+- **Charge of a periodic job.** A supercell got the charge of one copy, or none
+  once it was shown in 3D, and a crystal from a CIF could get the charge of the
+  molecule open in the editor. The atoms of the cell are counted now.
+- **Warnings about the crystal were never shown**: an incomplete CIF (only the
+  asymmetric unit), partly occupied or overlapping sites, ghost atoms left out
+  of the cell. They stand below the periodic settings now.
+- **A crystal shown in the 3D view** became a cluster in a vacuum box when the
+  generator was opened again. It keeps its cell.
+- **An input kept open from a closed project** took the molecule of the next
+  project, and could draw its own cell into it.
+- **CIF files.** Magnetic CIFs were read as the asymmetric unit only. Labels
+  without a type symbol such as HO1 or CD1 were read as holmium or cadmium.
+  Rows that could not be read were skipped, so atoms went missing: the read
+  now stops and shows the row.
+- **Reduce to the primitive cell** removed real distortions of up to 0.1 A.
+
+### Fixed
+
+- Save no longer writes a file that holds only an error message; it shows the
+  message instead. Cancelling the save no longer submits the older file.
+- Deuterium (D, 2H) is written as H, with a note about the mass.
+
 ## 2.5.4 — 2026-12-18
 
 ### Wrong results

@@ -4,6 +4,7 @@ import math
 import os
 import re
 
+from PySide6 import QtCore
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
@@ -26,7 +27,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from rdkit import Chem
+from rdkit import Chem  # noqa: F401 - input_loading takes it from here
 from rdkit.Chem import rdMolTransforms
 
 from . import PLUGIN_NAME, PLUGIN_VERSION, SETTINGS_FILE, cluster_link, oniom
@@ -43,7 +44,13 @@ from .keyword_builder import GaussianRouteBuilderDialog, parse_modredundant_line
 from .oniom_dialog import OniomLayerDialog
 
 try:
-    from .structure_panel import StructurePanel, find_cif_viewer_widget
+    from .cell_model import structure_warnings
+    from .elements import atomic_number
+    from .structure_panel import (
+        MOLECULE_CELLS,
+        StructurePanel,
+        find_cif_viewer_widget,
+    )
 except Exception as _exc:  # shared periodic modules not materialized
     logging.warning("Periodic structure panel unavailable: %s", _exc)
     StructurePanel = None
@@ -133,6 +140,35 @@ def _int_set(values):
         if idx >= 0:
             result.add(idx)
     return result
+
+
+class _CrystalAtom:
+    """A crystal's atom for the charge and electron count: neutral, closed shell."""
+
+    def __init__(self, element):
+        self._number = atomic_number(element) or 0
+
+    def GetAtomicNum(self):
+        return self._number
+
+    def GetFormalCharge(self):
+        return 0
+
+    def GetNumRadicalElectrons(self):
+        return 0
+
+    def HasProp(self, _name):
+        return False
+
+
+class _CellAtoms:
+    """The atoms of a periodic cell, each copy counted, read like a molecule."""
+
+    def __init__(self, atoms):
+        self._atoms = atoms
+
+    def GetAtoms(self):
+        return self._atoms
 
 
 def _charge_signature(mol):
@@ -798,8 +834,11 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
 
     def submit_to_cluster(self):
         """Hand the saved input to Job Manager. Saves first when needed."""
+        self._follow_molecule()
         if self.current_inp_file is None or self._is_modified():
             self.save_file()
+            if self._is_modified():
+                return  # refused or cancelled: the file on disk is another input
         if not self.current_inp_file or not os.path.isfile(self.current_inp_file):
             return  # the user cancelled the save dialog
         name = os.path.splitext(os.path.basename(self.current_inp_file))[0]
@@ -830,6 +869,8 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
 
     def _resolve_live_mol(self):
         """Prefer the currently active molecule via the context API callback."""
+        if getattr(self, "_project_detached", False):
+            return self.mol  # the host's molecule belongs to another project
         try:
             if self.get_molecule is not None:
                 live = self.get_molecule()
@@ -996,6 +1037,71 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
     # Preview / generation
     # ------------------------------------------------------------------
 
+    def _charge_molecule(self):
+        """What the charge and multiplicity describe; None when there is nothing.
+
+        In a periodic job these are the atoms of the cell: every copy in a
+        supercell counts, and a crystal has nothing to do with the molecule
+        open in the editor. The host's own molecule may be the 3D preview.
+        """
+        live = self._resolve_live_mol()
+        toggle = getattr(self, "pbc_enable", None)
+        panel = getattr(self, "structure_panel", None)
+        if panel is None or toggle is None or not toggle.isChecked():
+            return live
+        try:
+            cell = panel.build_cell()
+            if len(cell.atoms) > _MAX_PBC_ATOMS:
+                return None
+            if cell.source not in MOLECULE_CELLS:
+                return _CellAtoms([_CrystalAtom(atom.element) for atom in cell.atoms])
+            source = panel.source_molecule()
+            return _CellAtoms(
+                [source.GetAtomWithIdx(atom.source_index) for atom in cell.atoms]
+            )
+        except Exception as _e:
+            logging.debug("No cell to count the charge of: %s", _e)
+            return None
+
+    def _molecule_state(self):
+        """What the input takes from the host's molecule, to notice an edit."""
+        mol = self._resolve_live_mol()
+        if not mol:
+            return None
+        try:
+            conformer = mol.GetConformer()
+            points = [
+                conformer.GetAtomPosition(i) for i in range(mol.GetNumAtoms())
+            ]
+            return (
+                [(p.x, p.y, p.z) for p in points],
+                _charge_signature(mol),
+                mol.GetProp("moleditpy_cell") if mol.HasProp("moleditpy_cell") else "",
+            )
+        except Exception as _e:
+            logging.debug("Could not read the molecule's state: %s", _e)
+            return None
+
+    def _follow_molecule(self):
+        """Rebuild when the molecule was edited: nothing tells the dialog."""
+        if (
+            not getattr(self, "ui_ready", False)
+            or getattr(self, "_text_override", False)
+            or getattr(self, "_project_detached", False)
+        ):
+            return
+        state = self._molecule_state()
+        if state is not None and state != getattr(self, "_built_state", None):
+            self.update_preview()
+
+    def event(self, event):
+        """Coming back from the main window: show the molecule as it is now."""
+        handled = super().event(event)
+        # A closed dialog must not draw into the host.
+        if event.type() == QtCore.QEvent.Type.WindowActivate and self.isVisible():
+            self._follow_molecule()
+        return handled
+
     def _refresh_charge_mult_if_molecule_changed(self):
         """Recompute charge/mult when the live molecule is no longer the one
         they were derived from.
@@ -1004,10 +1110,11 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         made while the dialog is open (a proton removed, a charge added)
         would be written with the charge of the molecule as it was.
         """
-        if not self._resolve_live_mol():
+        mol = self._charge_molecule()
+        if not mol:
             return
         try:
-            signature = _charge_signature(self.mol)
+            signature = _charge_signature(mol)
         except Exception as _e:
             logging.warning("charge signature failed: %s", _e)
             return
@@ -1022,7 +1129,6 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
 
         self._refresh_charge_mult_if_molecule_changed()
         self._update_link1_warning()
-        self._update_pbc_note()
 
         if self.persistent_settings is not None:
             p = self.persistent_settings
@@ -1056,6 +1162,8 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                 p.update(self.structure_panel.read_settings())
 
         self._current_content = self.generate_input_content()
+        self._update_pbc_note()
+        self._built_state = self._molecule_state()
         if hasattr(self, "input_settings_widget"):
             self._write_generated_preview(self._current_content)
         else:
@@ -1259,6 +1367,9 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                     "neither the PBC keyword nor translation vectors are "
                     "written."
                 )
+            note = "\n".join(
+                filter(None, [note, *getattr(self, "_cell_warnings", [])])
+            )
         self.pbc_note.setText(note)
         self.pbc_note.setVisible(bool(note))
 
@@ -1529,6 +1640,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
         geometry_source = checkpoint_geometry(route_line)
 
         cell = None
+        self._cell_warnings = []
         pbc_toggle = getattr(self, "pbc_enable", None)
         pbc_on = (
             pbc_toggle is not None
@@ -1632,6 +1744,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
             try:
                 cell = self.structure_panel.build_cell()
             except Exception as exc:
+                self.structure_panel.refresh_summary(error=str(exc))
                 if not geometry_source:
                     return f"# Error generating coordinates: {exc}"
                 cell = None
@@ -1643,6 +1756,7 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
                         "limit for a Gaussian PBC input; reduce the supercell "
                         "repeats."
                     )
+                self._cell_warnings = structure_warnings(cell)
                 self.structure_panel.refresh_summary(cell)
         if pbc_on and geometry_source != "allcheck":
             route_line = self._route_with_pbc(route_line)
@@ -1910,7 +2024,20 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
     # Save
     # ------------------------------------------------------------------
 
+    def _refuse_failed_input(self):
+        """True, with the reason shown, when the preview is an error and no input."""
+        content = str(getattr(self, "_current_content", ""))
+        if getattr(self, "_text_override", False) or not content.startswith(
+            "# Error generating coordinates"
+        ):
+            return False
+        QMessageBox.critical(self, "Error", content.lstrip("# "))
+        return True
+
     def save_file(self):
+        self._follow_molecule()
+        if self._refuse_failed_input():
+            return
         coordinate_free = bool(checkpoint_geometry(self.keywords_edit.toPlainText()))
         if (
             self.link1_enable.isChecked()
@@ -2157,31 +2284,27 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
     # ------------------------------------------------------------------
 
     def calc_initial_charge_mult(self):
-        if not self._resolve_live_mol():
+        mol = self._charge_molecule()
+        if not mol:
             return
         try:
-            self._charge_signature = _charge_signature(self.mol)
-            try:
-                charge = Chem.GetFormalCharge(self.mol)
-            except Exception:
-                charge = 0
-            num_radical = sum(
-                atom.GetNumRadicalElectrons() for atom in self.mol.GetAtoms()
-            )
-            mult = num_radical + 1
+            self._charge_signature = _charge_signature(mol)
+            charge = sum(atom.GetFormalCharge() for atom in mol.GetAtoms())
+            num_radical = sum(atom.GetNumRadicalElectrons() for atom in mol.GetAtoms())
             self.charge_spin.setValue(int(charge))
-            self.mult_spin.setValue(int(mult))
+            self.mult_spin.setValue(int(num_radical + 1))
             self.validate_charge_mult()
         except Exception as _e:
             logging.warning("calc_initial_charge_mult failed: %s", _e)
 
     def validate_charge_mult(self):
-        if not self._resolve_live_mol():
+        mol = self._charge_molecule()
+        if not mol:
             return
         try:
             charge = self.charge_spin.value()
             mult = self.mult_spin.value()
-            total_electrons = _electron_count(self.mol, charge)
+            total_electrons = _electron_count(mol, charge)
             is_valid = (
                 0 <= mult - 1 <= total_electrons
                 and (total_electrons - mult + 1) % 2 == 0
@@ -2255,6 +2378,9 @@ class GaussianSetupDialogPro(QDialog, InputLoadingMixin):
 
     def _save_current_file(self):
         if not self.current_inp_file:
+            return
+        self._follow_molecule()
+        if self._refuse_failed_input():
             return
         try:
             saved_base = os.path.splitext(os.path.basename(self.current_inp_file))[0]

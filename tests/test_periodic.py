@@ -374,3 +374,232 @@ class TestPbcPersistence(_PeriodicTestCase):
         self.assertTrue(dlg2.pbc_enable.isChecked())
         self.assertAlmostEqual(dlg2.structure_panel.padding_spin.value(), 3.0)
         self.assertTrue(dlg2.structure_panel.isEnabled())
+
+
+class _Plotter:
+    def add_lines(self, *args, **kwargs):
+        pass
+
+    def add_point_labels(self, *args, **kwargs):
+        pass
+
+    def remove_actor(self, name):
+        pass
+
+    def render(self):
+        pass
+
+
+class _Host:
+    """A context whose molecule the 3D previews replace, as in MoleditPy."""
+
+    def __init__(self, molecule=None):
+        self.current_molecule = molecule
+        self.plotter = _Plotter()
+
+    def get_main_window(self):
+        return None
+
+
+def _embedded(smiles):
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    assert AllChem.EmbedMolecule(mol, randomSeed=42) == 0
+    return mol
+
+
+def _stretch(mol, by=0.5):
+    """Lengthen the bond of atoms 0 and 1 in place; the new length."""
+    from rdkit.Geometry import Point3D
+
+    conf = mol.GetConformer()
+    start, end = conf.GetAtomPosition(0), conf.GetAtomPosition(1)
+    length = start.Distance(end)
+    factor = (length + by) / length
+    conf.SetAtomPosition(
+        1,
+        Point3D(
+            start.x + factor * (end.x - start.x),
+            start.y + factor * (end.y - start.y),
+            start.z + factor * (end.z - start.z),
+        ),
+    )
+    return length + by
+
+
+def _bond_length(content):
+    rows = [
+        [float(v) for v in line.split()[1:]]
+        for line in content.splitlines()
+        if len(line.split()) == 4 and line.split()[0] in ("O", "N", "H")
+    ]
+    return sum((a - b) ** 2 for a, b in zip(rows[0], rows[1])) ** 0.5
+
+
+class _HostTestCase(_PeriodicTestCase):
+    def _hosted(self, host, **kwargs):
+        dlg = self._make_dialog(
+            mol=host.current_molecule,
+            get_molecule=lambda: host.current_molecule,
+            context=host,
+            **kwargs,
+        )
+        dlg.show()
+        self.addCleanup(dlg.deleteLater)
+        self.addCleanup(dlg.hide)
+        return dlg
+
+    def _return_to(self, dlg):
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.sendEvent(dlg, QEvent(QEvent.Type.WindowActivate))
+
+    def _cif(self, text):
+        path = os.path.join(self._tmpdir, "crystal.cif")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return path
+
+
+class TestEditedMolecule(_HostTestCase):
+    def test_the_preview_follows_an_edit_on_return(self):
+        for periodic in (False, True):
+            with self.subTest(periodic=periodic):
+                host = _Host(_make_water())
+                dlg = self._hosted(host)
+                dlg.pbc_enable.setChecked(periodic)
+                length = _stretch(host.current_molecule)
+                self._return_to(dlg)
+                self.assertAlmostEqual(
+                    _bond_length(dlg.preview_text.toPlainText()), length, places=3
+                )
+
+    def test_saving_writes_the_edit(self):
+        for periodic in (False, True):
+            with self.subTest(periodic=periodic):
+                host = _Host(_make_water())
+                dlg = self._hosted(host)
+                dlg.pbc_enable.setChecked(periodic)
+                length = _stretch(host.current_molecule)
+                path = os.path.join(self._tmpdir, "water.gjf")
+                with patch.object(
+                    main_dialog_mod.QFileDialog,
+                    "getSaveFileName",
+                    return_value=(path, ""),
+                ):
+                    dlg.save_file()
+                with open(path, encoding="utf-8") as fh:
+                    self.assertAlmostEqual(_bond_length(fh.read()), length, places=3)
+
+    def test_returning_without_an_edit_leaves_the_project_unmodified(self):
+        marks = []
+        host = _Host(_make_water())
+        dlg = self._hosted(host, mark_modified=lambda: marks.append(1))
+        dlg.pbc_enable.setChecked(True)
+        marks.clear()
+        self._return_to(dlg)
+        self.assertEqual(marks, [])
+
+    def test_text_edited_by_hand_is_kept(self):
+        host = _Host(_make_water())
+        dlg = self._hosted(host, persistent_settings={})
+        dlg.preview_text.setPlainText("my own input")
+        _stretch(host.current_molecule)
+        self._return_to(dlg)
+        self.assertEqual(dlg.preview_text.toPlainText(), "my own input")
+
+
+class TestPeriodicCharge(_HostTestCase):
+    def test_a_supercell_shown_in_3d_has_the_charge_of_every_copy(self):
+        dlg = self._hosted(_Host(_embedded("[NH4+]")))
+        dlg.pbc_enable.setChecked(True)
+        self.assertEqual(dlg.charge_spin.value(), 1)
+        dlg.structure_panel.repeat_spins[0].setValue(2)
+        dlg.update_preview()
+        dlg.structure_panel.preview_in_3d()
+        dlg.update_preview()
+        self.assertEqual(dlg.charge_spin.value(), 2)
+
+    def test_a_crystal_does_not_take_the_charge_of_the_molecule(self):
+        dlg = self._hosted(_Host(_embedded("[NH4+]")))
+        dlg.structure_panel.load_cif_path(self._cif(_CUBIC_CIF))
+        dlg.pbc_enable.setChecked(True)
+        self.assertEqual((dlg.charge_spin.value(), dlg.mult_spin.value()), (0, 1))
+        self.assertIn("\n0 1\n", dlg.preview_text.toPlainText())
+
+    def test_a_typed_charge_stays(self):
+        dlg = self._hosted(_Host(_make_water()))
+        dlg.pbc_enable.setChecked(True)
+        dlg.charge_spin.setValue(2)
+        dlg.structure_panel.padding_spin.setValue(7.0)
+        self.assertEqual(dlg.charge_spin.value(), 2)
+
+
+class TestCrystalInTheHost(_HostTestCase):
+    def test_a_shown_crystal_is_taken_up_with_its_cell(self):
+        host = _Host()
+        first = self._hosted(host)
+        first.structure_panel.load_cif_path(self._cif(_CUBIC_CIF))
+        first.pbc_enable.setChecked(True)
+        first.hide()
+        second = self._hosted(host)
+        second.pbc_enable.setChecked(True)
+        cell = second.structure_panel.build_cell()
+        self.assertEqual(cell.source, "molecule_cell")
+        self.assertEqual(len(cell.atoms), 2)
+        self.assertAlmostEqual(cell.lengths[0], 4.0, places=5)
+
+
+class TestStructureWarnings(_HostTestCase):
+    def _dialog(self, cif):
+        dlg = self._hosted(_Host())
+        dlg.structure_panel.load_cif_path(self._cif(cif))
+        dlg.pbc_enable.setChecked(True)
+        return dlg
+
+    def test_an_incomplete_cif_is_reported(self):
+        start = _CUBIC_CIF.index("loop_\n_symmetry")
+        end = _CUBIC_CIF.index("loop_\n_atom_site")
+        cif = (_CUBIC_CIF[:start] + _CUBIC_CIF[end:]).replace(
+            "I m -3 m", "not a group"
+        )
+        dlg = self._dialog(cif)
+        self.assertFalse(dlg.pbc_note.isHidden())
+        self.assertIn("only the asymmetric unit", dlg.pbc_note.text())
+        # Also in the next generator, which reads the crystal from the 3D view.
+        dlg.hide()
+        second = self._hosted(dlg.context)
+        second.pbc_enable.setChecked(True)
+        self.assertIn("only the asymmetric unit", second.pbc_note.text())
+
+    def test_the_warning_goes_with_the_structure(self):
+        dlg = self._dialog(_CUBIC_CIF.replace("Fe1 Fe", "D1 D"))
+        self.assertIn("deuterium", dlg.pbc_note.text())
+        dlg.structure_panel.load_cif_path(self._cif(_CUBIC_CIF))
+        self.assertEqual(dlg.pbc_note.text(), "")
+
+    def test_a_refused_file_is_explained_and_not_saved(self):
+        dlg = self._dialog(_CUBIC_CIF.replace("z+1/2'", "q+1/2'"))
+        self.assertIn("q+1/2", dlg.preview_text.toPlainText())
+        self.assertIn("q+1/2", dlg.structure_panel.summary_label.text())
+        with patch.object(main_dialog_mod.QMessageBox, "critical") as shown:
+            with patch.object(main_dialog_mod.QFileDialog, "getSaveFileName") as asked:
+                dlg.save_file()
+        self.assertIn("q+1/2", shown.call_args.args[2])
+        asked.assert_not_called()
+
+
+class TestDetachedDialog(_HostTestCase):
+    def test_it_keeps_its_molecule_and_draws_nothing_into_the_next_project(self):
+        from PySide6.QtWidgets import QWidget
+
+        host = _Host(_make_water())
+        window = QWidget()
+        self.addCleanup(window.deleteLater)
+        dlg = self._hosted(host, parent=window)
+        dlg.pbc_enable.setChecked(True)
+        dlg.detach_project()
+        window.current_mol = host.current_molecule = other = _embedded("N")
+        dlg.structure_panel.padding_spin.setValue(7.0)
+        self.assertIs(host.current_molecule, other)
+        self.assertEqual(len(dlg.structure_panel.build_cell().atoms), 3)

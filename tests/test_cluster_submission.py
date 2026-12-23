@@ -20,6 +20,7 @@ def test_gaussian_main_dialog_submit_to_cluster_accepts(tmp_path):
 
     dlg = types.SimpleNamespace(
         current_inp_file=target,
+        _follow_molecule=MagicMock(),
         _is_modified=MagicMock(return_value=False),
         parent=MagicMock(return_value=None),
         accept=MagicMock(),
@@ -37,6 +38,7 @@ def test_gaussian_main_dialog_submit_to_cluster_handles_failure(tmp_path):
 
     dlg = types.SimpleNamespace(
         current_inp_file=target,
+        _follow_molecule=MagicMock(),
         _is_modified=MagicMock(return_value=False),
         parent=MagicMock(return_value=None),
         accept=MagicMock(),
