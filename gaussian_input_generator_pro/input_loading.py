@@ -529,6 +529,10 @@ class InputLoadingMixin:
         self.get_molecule = None
         self.display_molecule = None
         self._project_detached = True
+        # Its previews would replace the molecule of the next project.
+        panel = getattr(self, "structure_panel", None)
+        if panel is not None:
+            panel.context = None
         self.input_notice.setText(
             "This input belongs to the previous project. Save it separately; "
             "it is no longer linked to the current project."
