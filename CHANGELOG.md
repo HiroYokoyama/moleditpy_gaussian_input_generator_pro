@@ -3,6 +3,54 @@
 Compiled from the GitHub release notes, pull requests and git history. Dates
 are those of the GitHub releases.
 
+## 2.5.6 — 2026-12-23
+
+### Wrong results
+
+Each affected 2.5.5 and earlier.
+
+- **Scan steps.** A step count or step size that could not be read (`36.0`,
+  `0,05`, `5 deg`) was written as 10 steps of 0.10 while the table showed what
+  was typed. Apply now marks the cell and stops. Look at the `S` lines of such
+  scans and repeat those with the wrong range.
+- **Geometry level of `A//B` routes.** The builder wrote the first method on both
+  sides: `M062X/def2TZVP//B3LYP/6-31G(d)` became `...//M062X/6-31G(d)`. The text
+  after `//` is kept. Repeat jobs whose route went through Apply.
+- **A single point after a scan** became `Opt=(ModRedundant)` when the builder was
+  opened again in the same dialog.
+- **`TD` without `NStates`** was rewritten with 6 states; it stays at Gaussian's 3.
+- **ONIOM layers after an edit.** When atoms were deleted or the molecule was
+  replaced, the layers kept their numbers and held other atoms. Such an input is
+  refused now. Check the layer letters of ONIOM inputs written after an edit.
+- **Loaded files.** Reset/Refresh wrote the molecule of the main window when the
+  coordinates of the file could not be read, made frozen atoms free, and left PBC
+  or ONIOM on from the job before. ONIOM files with one charge pair and freeze
+  codes were read with shifted coordinates. Repeat jobs made this way.
+- **Charge and multiplicity** stopped at 10, too few for a large supercell of ions
+  or radicals.
+
+### Fixed
+
+- Constraints are written before the basis set and `$NBO`, each as its own
+  section. Applying the builder repairs a tail that has them inside the basis set.
+- Solvents with a comma (`N,N-DiMethylFormamide`, `1,4-Dioxane`) can be changed.
+- The builder shows `scrf=(solvent=water)`, `SCRF=SMD`, `td(nstates=10)`,
+  `Pop=(NBO,...)` and similar spellings, and a new choice replaces the old one
+  instead of standing beside it. The same holds for entries from the search.
+- IRC jobs get `CalcFC` unless the route says where the force constants are.
+- Ghost atoms from an XYZ file keep their label (`Bq`, `H:` as `H-Bq`); an unnamed
+  dummy atom stops the input instead of being written as `*`.
+- Read from files now: `0,1` as the charge line, `H(Iso=2)`, `C(Fragment=1)`, atom
+  types, inline `Variables:`, translation vectors with their cell, `%mem` without
+  a unit, `%cpu`. Z-matrix variables no longer stay in the tail.
+- Reset/Refresh asks first, and names what the settings cannot write again.
+- ONIOM takes `CCSD(T)/basis` and the like as the High layer, and does not take
+  `TDA` for a method. Copied coordinates of a plain second job have no layers.
+- WFN/WFX files are named after the saved input, so two jobs in one folder no
+  longer overwrite each other's file.
+- SCRF Dipole has a field for the radius and says when it is missing. The Gen
+  template says that LanL2DZ needs its core potential.
+
 ## 2.5.5 — 2026-12-23
 
 Uses moleditpy-periodic-shared 1.6.1 (1.5.0 before).
