@@ -268,7 +268,7 @@ Frequency on checkpoint
 ## Installation
 
 1. Ensure MoleditPy is installed.
-2. Download the plugin from the [MoleditPy Plugin Explorer](https://hiroyokoyama.github.io/moleditpy-plugins/explorer/?q=Gaussian+Input+Generator+Pro) into your MoleditPy plugins directory, or copy the `gaussian_input_generator_pro/` folder directly into your plugins directory:
+2. Download the plugin from the [MoleditPy Plugin Explorer](https://hiroyokoyama.github.io/moleditpy-plugins/explorer/?n=Gaussian+Input+Generator+Pro) into your MoleditPy plugins directory, or copy the `gaussian_input_generator_pro/` folder directly into your plugins directory:
    - **Windows**: `C:\Users\<YourName>\.moleditpy\plugins\`
    - **Linux / macOS**: `~/.moleditpy/plugins/`
 3. Restart MoleditPy — **Gaussian Input Generator Pro** will appear in the Plugins menu.
