@@ -3,6 +3,17 @@
 Compiled from the GitHub release notes, pull requests and git history. Dates
 are those of the GitHub releases.
 
+## 2.5.7 — 2026-12-29
+
+### Fixed
+
+- MoleditPy now knows when a structure has no bond orders, only single bonds from the
+  distances: it no longer offers to optimize it with them, and its analysis takes the
+  properties from the atoms.
+- MoleditPy now knows that the bonds of a cell drawn from its atoms come from the
+  distances alone: it no longer offers to optimize such a preview, and its analysis
+  takes the properties from the atoms (moleditpy-periodic-shared 1.6.3).
+
 ## 2.5.6 — 2026-12-23
 
 ### Wrong results
